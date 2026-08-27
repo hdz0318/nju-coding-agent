@@ -70,7 +70,6 @@ def test_messages_to_wire_preserves_tool_protocol() -> None:
             "role": "tool",
             "content": '{"ok":true}',
             "tool_call_id": "call-1",
-            "name": "read_file",
         },
     ]
 
@@ -121,6 +120,20 @@ def test_parse_multiple_tool_calls() -> None:
 
     assert [call.name for call in turn.tool_calls] == ["read_file", "run_command"]
     assert turn.tool_calls[0].arguments == {"path": "a.py"}
+
+
+def test_parse_rejects_duplicate_tool_call_ids() -> None:
+    provider = make_provider()
+    call = {
+        "id": "duplicate",
+        "type": "function",
+        "function": {"name": "read_file", "arguments": '{"path":"a.py"}'},
+    }
+
+    with pytest.raises(ProviderError, match="unique"):
+        provider._parse_response(
+            {"choices": [{"message": {"content": None, "tool_calls": [call, call]}}]}
+        )
 
 
 @pytest.mark.parametrize(

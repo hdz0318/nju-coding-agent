@@ -35,3 +35,24 @@ def test_rejects_symlink_escape(tmp_path: Path) -> None:
 
     with pytest.raises(PathSecurityError):
         resolve_workspace_path(workspace, "link/secret.txt")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ".env",
+        ".env.local",
+        ".git/config",
+        ".coding-agent/sessions/run.jsonl",
+        ".venv/pyvenv.cfg",
+    ],
+)
+def test_rejects_sensitive_workspace_paths(tmp_path: Path, value: str) -> None:
+    with pytest.raises(PathSecurityError, match="sensitive"):
+        resolve_workspace_path(tmp_path, value)
+
+
+def test_allows_public_environment_template(tmp_path: Path) -> None:
+    resolved = resolve_workspace_path(tmp_path, ".env.example")
+
+    assert resolved == (tmp_path / ".env.example").resolve()

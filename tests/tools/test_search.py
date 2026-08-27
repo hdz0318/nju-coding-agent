@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
+import coding_agent.tools.search as search_module
 from coding_agent.models import ToolCall
 from coding_agent.tools.base import ToolContext, ToolRegistry
 from coding_agent.tools.search import make_search_tool
@@ -58,3 +61,24 @@ def test_search_rejects_path_escape(tmp_path: Path) -> None:
 
     assert not result.ok
     assert "workspace" in (result.error or "")
+
+
+def test_python_search_skips_oversized_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(search_module.shutil, "which", lambda _name: None)
+    (tmp_path / "huge.txt").write_text("x" * 2_000_001 + "needle", encoding="utf-8")
+    (tmp_path / "small.txt").write_text("needle", encoding="utf-8")
+
+    result = ToolRegistry([make_search_tool()]).execute(
+        ToolCall(
+            "1",
+            "search_text",
+            {"query": "needle", "path": ".", "glob": "*.txt"},
+        ),
+        context(tmp_path),
+    )
+
+    assert result.ok
+    assert "small.txt" in result.output
+    assert "huge.txt" not in result.output

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,12 @@ class DemoProvider:
         messages: Sequence[Message],
         tools: Sequence[dict[str, Any]],
     ) -> AssistantTurn:
-        del messages, tools
+        del tools
+        if self.index:
+            previous = messages[-1]
+            assert previous.role.value == "tool"
+            assert previous.content is not None
+            assert json.loads(previous.content)["ok"] is True
         turns = [
             AssistantTurn(
                 None,
@@ -51,10 +57,7 @@ class DemoProvider:
                         "test",
                         "run_command",
                         {
-                            "command": (
-                                "uv run --no-project --with pytest "
-                                "--python 3.11 pytest -q"
-                            ),
+                            "command": (f"{Path(sys.executable).name} -m pytest -q"),
                             "timeout_seconds": 60,
                         },
                     ),

@@ -8,8 +8,9 @@ from typing import Any
 from rich.console import Console
 
 from coding_agent.cli import main
-from coding_agent.models import AssistantTurn, Message, ToolCall
+from coding_agent.models import AssistantTurn, Message, Role, ToolCall
 from coding_agent.provider import ProviderError
+from coding_agent.session import SessionStore, message_to_dict
 
 
 class FakeProvider:
@@ -127,3 +128,50 @@ def test_sessions_command_does_not_require_api_key(tmp_path: Path) -> None:
 
     assert code == 0
     assert "No sessions" in stream.getvalue()
+
+
+def test_resume_rejects_terminal_session(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    session = store.create()
+    session.append("message", {"message": message_to_dict(Message(Role.SYSTEM, "s"))})
+    session.append("message", {"message": message_to_dict(Message(Role.USER, "u"))})
+    session.append("completed", {"steps": 1})
+    console, stream = output_console()
+
+    code = main(
+        ["resume", session.session_id, "--workspace", str(tmp_path)],
+        environ={"CODING_AGENT_API_KEY": "secret"},
+        provider_factory=lambda _config: FakeProvider([AssistantTurn("bad", ())]),
+        console=console,
+    )
+
+    assert code == 2
+    assert "not resumable" in stream.getvalue().lower()
+
+
+def test_resume_reports_incomplete_tool_group_without_traceback(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    session = store.create()
+    messages = [
+        Message(Role.SYSTEM, "rules"),
+        Message(Role.USER, "task"),
+        Message(
+            Role.ASSISTANT,
+            None,
+            tool_calls=(ToolCall("pending", "read_file", {"path": "a.py"}),),
+        ),
+    ]
+    for message in messages:
+        session.append("message", {"message": message_to_dict(message)})
+    console, stream = output_console()
+
+    code = main(
+        ["resume", session.session_id, "--workspace", str(tmp_path)],
+        environ={"CODING_AGENT_API_KEY": "secret"},
+        provider_factory=lambda _config: FakeProvider([AssistantTurn("bad", ())]),
+        console=console,
+    )
+
+    assert code == 2
+    assert "cannot resume session" in stream.getvalue().lower()
+    assert "pending" in stream.getvalue().lower()

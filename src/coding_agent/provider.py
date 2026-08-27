@@ -29,7 +29,7 @@ def messages_to_wire(messages: Sequence[Message]) -> list[dict[str, Any]]:
             "role": message.role.value,
             "content": message.content,
         }
-        if message.name is not None:
+        if message.name is not None and message.role is not Role.TOOL:
             wire["name"] = message.name
         if message.role is Role.ASSISTANT and message.tool_calls:
             wire["tool_calls"] = [
@@ -178,6 +178,9 @@ class OpenAICompatibleProvider:
         calls: list[ToolCall] = []
         for raw_call in raw_calls:
             calls.append(self._parse_tool_call(raw_call))
+        call_ids = [call.id for call in calls]
+        if len(call_ids) != len(set(call_ids)):
+            raise ProviderError("assistant tool call IDs must be unique")
         if content is None and not calls:
             raise ProviderError(
                 "assistant response contains neither text nor tool calls"

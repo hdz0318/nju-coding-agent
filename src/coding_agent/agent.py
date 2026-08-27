@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 
-from coding_agent.context import Conversation
+from coding_agent.context import ContextInvariantError, Conversation
 from coding_agent.models import (
     Message,
     Role,
@@ -95,7 +95,14 @@ class Agent:
                     turn.content,
                     tool_calls=turn.tool_calls,
                 )
-                conversation.add(assistant)
+                try:
+                    conversation.add(assistant)
+                except ContextInvariantError as error:
+                    return self._terminate(
+                        TerminationReason.PROVIDER_ERROR,
+                        f"Provider returned invalid tool-call ordering: {error}",
+                        step,
+                    )
                 self._persist_message(assistant)
                 self._emit(
                     "assistant",

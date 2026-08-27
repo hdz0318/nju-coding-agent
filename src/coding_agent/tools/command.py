@@ -12,6 +12,9 @@ from coding_agent.models import ToolResult
 from coding_agent.tools.base import Tool, ToolContext
 
 _MAX_OUTPUT_CHARS = 40_000
+_SENSITIVE_ENVIRONMENT_NAME = re.compile(
+    r"API_?KEY|TOKEN|SECRET|PASSWORD|AUTH|CREDENTIAL", re.IGNORECASE
+)
 
 
 class CommandRisk(StrEnum):
@@ -27,8 +30,8 @@ _BLOCKED_PATTERNS = (
     r"\bstart-process\b[^\r\n]*\b-verb\s+runas\b",
     r"\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f|filter-repo)\b",
     r"\bgit\s+push\b[^\r\n]*(?:--force|-f)\b",
-    r"\b(?:remove-item|rm|rmdir)\b[^\r\n]*(?:-recurse|-r)\b",
-    r"\b(?:rm|rmdir)\s+-[a-z]*r[a-z]*f\b",
+    r"\b(?:remove-item|rm|rmdir|ri|del|erase|rd)\b[^\r\n]*(?:-recurse|-r)\b",
+    r"\b(?:rm|rmdir|ri|rd)\s+-[a-z]*r[a-z]*f\b",
 )
 
 _CONFIRM_PATTERNS = (
@@ -39,10 +42,22 @@ _CONFIRM_PATTERNS = (
     r"\b(?:python|py|powershell|pwsh|cmd)\s+(?:-c|/c|-command)\b",
 )
 
+_SAFE_PATTERNS = (
+    r"^(?:get-childitem|gci|ls|dir)(?:\s|$)",
+    r"^(?:get-content|gc|type|select-string|test-path)(?:\s|$)",
+    r"^git\s+(?:status|diff|log|show|rev-parse|grep)(?:\s|$)",
+    r"^git\s+branch(?:\s+--(?:show-current|list|contains|merged|no-merged))?(?:\s|$)",
+    r"^(?:python|py)(?:\.exe)?\s+-m\s+(?:pytest|ruff|pyright)(?:\s|$)",
+    r"^(?:pytest|ruff|pyright|rg)(?:\.exe)?(?:\s|$)",
+    r"^uv\s+run\b[^\r\n]*\b(?:pytest|ruff|pyright)\b",
+)
+
 
 def classify_command(command: str, workspace: Path) -> CommandRisk:
     normalized = command.strip().lower()
     if not normalized:
+        return CommandRisk.BLOCKED
+    if _contains_dynamic_or_composed_syntax(command):
         return CommandRisk.BLOCKED
     if any(
         re.search(pattern, normalized, re.IGNORECASE) for pattern in _BLOCKED_PATTERNS
@@ -54,10 +69,33 @@ def classify_command(command: str, workspace: Path) -> CommandRisk:
         re.search(pattern, normalized, re.IGNORECASE) for pattern in _CONFIRM_PATTERNS
     ):
         return CommandRisk.CONFIRM
-    return CommandRisk.SAFE
+    if any(re.search(pattern, normalized) for pattern in _SAFE_PATTERNS):
+        return CommandRisk.SAFE
+    return CommandRisk.CONFIRM
+
+
+def _contains_dynamic_or_composed_syntax(command: str) -> bool:
+    if "$" in command or "`" in command:
+        return True
+    if re.search(r"%[A-Za-z_][A-Za-z0-9_]*%", command):
+        return True
+
+    quote: str | None = None
+    for character in command:
+        if character in {"'", '"'}:
+            if quote is None:
+                quote = character
+            elif quote == character:
+                quote = None
+            continue
+        if quote is None and character in "&|;><\r\n":
+            return True
+    return quote is not None
 
 
 def _contains_outside_path(command: str, workspace: Path) -> bool:
+    if "..\\" in command or "../" in command or "\\\\" in command:
+        return True
     for match in re.finditer(r"[A-Za-z]:[\\/][^;&|\"'\r\n]*", command):
         raw = match.group(0).strip()
         try:
@@ -122,6 +160,7 @@ def _run_command(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
             errors="replace",
             timeout=timeout,
             check=False,
+            env=_safe_subprocess_environment(),
         )
     except subprocess.TimeoutExpired as exc:
         output = _combine_output(_to_text(exc.stdout), _to_text(exc.stderr))
@@ -169,3 +208,11 @@ def _clip_output(output: str) -> str:
     half = (_MAX_OUTPUT_CHARS - 80) // 2
     removed = len(output) - (half * 2)
     return f"{output[:half]}\n...[clipped {removed} characters]...\n{output[-half:]}"
+
+
+def _safe_subprocess_environment() -> dict[str, str]:
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if _SENSITIVE_ENVIRONMENT_NAME.search(name) is None
+    }

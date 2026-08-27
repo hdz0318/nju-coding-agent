@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -62,13 +64,55 @@ def test_readme_rejects_missing_fields_or_credentials(
         validate_readme(path)
 
 
-def test_video_accepts_mp4_under_200_mib(tmp_path: Path) -> None:
+def make_test_video(path: Path, duration_seconds: float) -> None:
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        pytest.skip("ffmpeg and ffprobe are required for media validation tests")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=16x16:r=1",
+            "-t",
+            str(duration_seconds),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            str(path),
+        ],
+        check=True,
+    )
+
+
+def test_video_accepts_real_mp4_under_limits(tmp_path: Path) -> None:
     video = tmp_path / "demo.mp4"
-    video.write_bytes(b"small")
+    make_test_video(video, 1)
 
     result = validate_video(video)
 
-    assert result.size_bytes == 5
+    assert result.size_bytes > 0
+    assert 0 < result.duration_seconds <= 1.1
+
+
+def test_video_rejects_invalid_file_renamed_mp4(tmp_path: Path) -> None:
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"not a video")
+
+    with pytest.raises(SubmissionValidationError, match="有效 MP4"):
+        validate_video(video)
+
+
+def test_video_rejects_duration_over_two_minutes(tmp_path: Path) -> None:
+    video = tmp_path / "demo.mp4"
+    make_test_video(video, 121)
+
+    with pytest.raises(SubmissionValidationError, match="120"):
+        validate_video(video)
 
 
 def test_video_rejects_wrong_extension(tmp_path: Path) -> None:

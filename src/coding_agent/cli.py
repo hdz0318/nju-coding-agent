@@ -10,6 +10,7 @@ from rich.table import Table
 
 from coding_agent.agent import Agent
 from coding_agent.config import Config, ConfigError
+from coding_agent.context import ContextInvariantError
 from coding_agent.models import RunResult, TerminationReason
 from coding_agent.provider import OpenAICompatibleProvider, Provider
 from coding_agent.session import Session, SessionStore
@@ -99,7 +100,7 @@ def main(
 
     factory = provider_factory or _make_provider
     provider = factory(config)
-    store = SessionStore(config.workspace)
+    store = SessionStore(config.workspace, secrets=(config.api_key,))
     if arguments.command == "run":
         result = _run_task(
             str(arguments.task), config, provider, store.create(), output, input_fn
@@ -113,12 +114,19 @@ def main(
         except (ValueError, FileNotFoundError) as error:
             output.print(f"[red]Cannot resume session:[/red] {error}")
             return 2
-        messages = session.load_messages()
-        if len(messages) < 2:
-            output.print("[red]Session has no recoverable conversation.[/red]")
+        if not session.is_resumable():
+            output.print("[red]Cannot resume session:[/red] session is not resumable")
             return 2
-        agent = _make_agent(config, provider, session, output, input_fn)
-        return _render_result(agent.resume(messages), output)
+        try:
+            messages = session.load_messages()
+            if len(messages) < 2:
+                raise ValueError("session has no recoverable conversation")
+            agent = _make_agent(config, provider, session, output, input_fn)
+            result = agent.resume(messages)
+        except (ContextInvariantError, ValueError) as error:
+            output.print(f"[red]Cannot resume session:[/red] {error}")
+            return 2
+        return _render_result(result, output)
     output.print("[red]Unknown command.[/red]")
     return 2
 

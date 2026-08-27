@@ -35,12 +35,57 @@ def test_classifies_dangerous_commands_as_blocked(command: str, tmp_path: Path) 
 
 
 @pytest.mark.parametrize(
+    "command",
+    [
+        "Get-Content ..\\secret.txt",
+        "Get-Content ../secret.txt",
+        "Get-Content \\\\server\\share\\file",
+    ],
+)
+def test_classifies_explicit_command_path_escape_as_blocked(
+    command: str, tmp_path: Path
+) -> None:
+    assert classify_command(command, tmp_path) is CommandRisk.BLOCKED
+
+
+@pytest.mark.parametrize(
     "command", ["Remove-Item a.txt", "git commit -m test", "uv add requests"]
 )
 def test_classifies_mutating_commands_for_confirmation(
     command: str, tmp_path: Path
 ) -> None:
     assert classify_command(command, tmp_path) is CommandRisk.CONFIRM
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Set-Location .",
+        "Start-Sleep -Milliseconds 1",
+        "python -c \"print('hello')\"",
+    ],
+)
+def test_classifies_unknown_static_commands_for_confirmation(
+    command: str, tmp_path: Path
+) -> None:
+    assert classify_command(command, tmp_path) is CommandRisk.CONFIRM
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        '& ("Remove"+"-Item") -Recurse project',
+        "Write-Output pwned > outside.txt",
+        "Get-ChildItem | Remove-Item",
+        "Get-ChildItem; Remove-Item a.txt",
+        "Get-Content $env:USERPROFILE\\secret.txt",
+        "Get-Content ${HOME}\\secret.txt",
+        "Get-Content %USERPROFILE%\\secret.txt",
+        "ri -Recurse project",
+    ],
+)
+def test_blocks_dynamic_or_composed_powershell(command: str, tmp_path: Path) -> None:
+    assert classify_command(command, tmp_path) is CommandRisk.BLOCKED
 
 
 def make_context(
@@ -73,14 +118,17 @@ def test_command_returns_nonzero_exit_and_stderr(tmp_path: Path) -> None:
         ToolCall(
             "1",
             "run_command",
-            {"command": "Write-Error bad; exit 3", "timeout_seconds": 10},
+            {
+                "command": "python -m pytest definitely_missing_test_file.py -q",
+                "timeout_seconds": 10,
+            },
         ),
         make_context(tmp_path),
     )
 
     assert not result.ok
-    assert "bad" in result.output
-    assert result.metadata["exit_code"] == 3
+    assert "not found" in result.output.lower()
+    assert result.metadata["exit_code"] != 0
 
 
 def test_command_timeout_is_reported(tmp_path: Path) -> None:
@@ -124,3 +172,28 @@ def test_blocked_command_never_runs_in_auto_mode(tmp_path: Path) -> None:
 
     assert not result.ok
     assert "blocked" in (result.error or "")
+
+
+def test_command_subprocess_cannot_read_api_key_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CODING_AGENT_API_KEY", "must-not-leak")
+    registry = ToolRegistry([make_command_tool()])
+
+    result = registry.execute(
+        ToolCall(
+            "1",
+            "run_command",
+            {
+                "command": (
+                    'python -c "import os;'
+                    "print(os.getenv('CODING_AGENT_API_KEY',''))\""
+                )
+            },
+        ),
+        make_context(tmp_path),
+    )
+
+    assert result.ok
+    assert "must-not-leak" not in result.output
+    assert result.output == ""

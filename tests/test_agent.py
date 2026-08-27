@@ -157,6 +157,25 @@ def test_provider_error_returns_failure_result(tmp_path: Path) -> None:
     assert "network unavailable" in result.final_text
 
 
+def test_duplicate_provider_tool_ids_return_failure_result(tmp_path: Path) -> None:
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(
+                None,
+                (
+                    ToolCall("duplicate", "echo", {"text": "a"}),
+                    ToolCall("duplicate", "echo", {"text": "b"}),
+                ),
+            )
+        ]
+    )
+
+    result = make_agent(tmp_path, provider).run("Work")
+
+    assert result.reason is TerminationReason.PROVIDER_ERROR
+    assert "invalid tool-call ordering" in result.final_text
+
+
 def test_keyboard_interrupt_returns_interrupted_result(tmp_path: Path) -> None:
     provider = ScriptedProvider([KeyboardInterrupt()])
 

@@ -15,6 +15,15 @@ from coding_agent.models import Message, Role, ToolCall
 _SCHEMA_VERSION = 1
 _TERMINAL_EVENTS = {"completed", "failed", "interrupted"}
 _SECRET_KEY = re.compile(r"api[_-]?key|authorization|token", re.IGNORECASE)
+_SECRET_VALUE_PATTERNS = (
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{12,}", re.IGNORECASE),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
+    re.compile(
+        r"(?:api[_-]?key|access[_-]?token)\s*[:=]\s*['\"]?"
+        r"[A-Za-z0-9._~+/-]{12,}",
+        re.IGNORECASE,
+    ),
+)
 _SESSION_ID = re.compile(r"[0-9a-f]{32}")
 
 
@@ -33,16 +42,19 @@ class SessionInfo:
 
 
 class Session:
-    def __init__(self, path: Path, session_id: str) -> None:
+    def __init__(
+        self, path: Path, session_id: str, secrets: tuple[str, ...] = ()
+    ) -> None:
         self.path = path
         self.session_id = session_id
+        self._secrets = tuple(secret for secret in secrets if len(secret) >= 6)
 
     def append(self, event: str, payload: Mapping[str, Any]) -> None:
         record = {
             "timestamp": datetime.now(UTC).isoformat(),
             "event": event,
             "schema_version": _SCHEMA_VERSION,
-            "payload": _redact(dict(payload)),
+            "payload": _redact(dict(payload), secrets=self._secrets),
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8", newline="") as stream:
@@ -87,14 +99,21 @@ class Session:
             messages.append(message_from_dict(cast(dict[str, Any], message_value)))
         return messages
 
+    def is_resumable(self) -> bool:
+        names = {event.get("event") for event in self.load_events().events}
+        return "message" in names and not bool(names & _TERMINAL_EVENTS)
+
 
 class SessionStore:
-    def __init__(self, workspace: Path) -> None:
+    def __init__(self, workspace: Path, *, secrets: tuple[str, ...] = ()) -> None:
         self.directory = workspace.resolve() / ".coding-agent" / "sessions"
+        self._secrets = secrets
 
     def create(self) -> Session:
         session_id = uuid.uuid4().hex
-        return Session(self.directory / f"{session_id}.jsonl", session_id)
+        return Session(
+            self.directory / f"{session_id}.jsonl", session_id, self._secrets
+        )
 
     def open(self, session_id: str) -> Session:
         if _SESSION_ID.fullmatch(session_id) is None:
@@ -102,7 +121,7 @@ class SessionStore:
         path = self.directory / f"{session_id}.jsonl"
         if not path.is_file():
             raise FileNotFoundError(f"session not found: {session_id}")
-        return Session(path, session_id)
+        return Session(path, session_id, self._secrets)
 
     def list_sessions(self) -> list[SessionInfo]:
         if not self.directory.is_dir():
@@ -111,15 +130,14 @@ class SessionStore:
         for path in self.directory.glob("*.jsonl"):
             if _SESSION_ID.fullmatch(path.stem) is None:
                 continue
-            session = Session(path, path.stem)
+            session = Session(path, path.stem, self._secrets)
             events = session.load_events().events
-            names = {event.get("event") for event in events}
             infos.append(
                 SessionInfo(
                     session_id=path.stem,
                     updated_at=datetime.fromtimestamp(path.stat().st_mtime, UTC),
                     event_count=len(events),
-                    resumable="message" in names and not bool(names & _TERMINAL_EVENTS),
+                    resumable=session.is_resumable(),
                 )
             )
         return sorted(infos, key=lambda item: item.updated_at, reverse=True)
@@ -184,14 +202,31 @@ def message_from_dict(value: Mapping[str, Any]) -> Message:
     )
 
 
-def _redact(value: object, key: str | None = None) -> object:
+def _redact(
+    value: object,
+    key: str | None = None,
+    *,
+    secrets: tuple[str, ...] = (),
+) -> object:
     if key is not None and _SECRET_KEY.search(key):
         return "[REDACTED]"
     if isinstance(value, dict):
         items = cast(dict[object, object], value).items()
-        return {str(item_key): _redact(item, str(item_key)) for item_key, item in items}
+        return {
+            str(item_key): _redact(item, str(item_key), secrets=secrets)
+            for item_key, item in items
+        }
     if isinstance(value, list):
-        return [_redact(item) for item in cast(list[object], value)]
+        return [_redact(item, secrets=secrets) for item in cast(list[object], value)]
     if isinstance(value, tuple):
-        return [_redact(item) for item in cast(tuple[object, ...], value)]
+        return [
+            _redact(item, secrets=secrets) for item in cast(tuple[object, ...], value)
+        ]
+    if isinstance(value, str):
+        redacted = value
+        for secret in secrets:
+            redacted = redacted.replace(secret, "[REDACTED]")
+        for pattern in _SECRET_VALUE_PATTERNS:
+            redacted = pattern.sub("[REDACTED]", redacted)
+        return redacted
     return value

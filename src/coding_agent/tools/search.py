@@ -14,6 +14,7 @@ from coding_agent.tools.base import Tool, ToolContext
 _MAX_FILES = 10_000
 _MAX_MATCHES = 200
 _MAX_OUTPUT_CHARS = 40_000
+_MAX_INPUT_BYTES = 2_000_000
 _IGNORED_PARTS = {".git", ".coding-agent", ".venv", ".venv-verify"}
 
 
@@ -140,6 +141,8 @@ def _search_with_python(
         if visited > _MAX_FILES:
             break
         try:
+            if path.stat().st_size > _MAX_INPUT_BYTES:
+                continue
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue

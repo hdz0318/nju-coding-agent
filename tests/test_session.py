@@ -40,6 +40,27 @@ def test_session_recursively_redacts_secrets(tmp_path: Path) -> None:
     assert "visible" in stored
 
 
+def test_session_redacts_configured_secret_from_message_content(tmp_path: Path) -> None:
+    session = SessionStore(tmp_path, secrets=("plain-secret-value",)).create()
+
+    session.append(
+        "message",
+        {
+            "message": {
+                "role": "tool",
+                "content": (
+                    "output contained plain-secret-value and Bearer abcdefghijklmnop"
+                ),
+            }
+        },
+    )
+
+    stored = session.path.read_text(encoding="utf-8")
+    assert "plain-secret-value" not in stored
+    assert "abcdefghijklmnop" not in stored
+    assert stored.count("[REDACTED]") >= 2
+
+
 def test_session_reconstructs_messages_with_tool_calls(tmp_path: Path) -> None:
     session = SessionStore(tmp_path).create()
     messages = [

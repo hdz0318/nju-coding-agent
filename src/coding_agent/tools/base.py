@@ -96,6 +96,8 @@ def _validate_arguments(
             if isinstance(expected_name, str)
             else None
         )
+        if expected is int and isinstance(value, bool):
+            return f"argument {name} must be integer"
         if expected is not None and not isinstance(value, expected):
             return f"argument {name} must be {expected_name}"
         minimum: object = definition.get("minimum")

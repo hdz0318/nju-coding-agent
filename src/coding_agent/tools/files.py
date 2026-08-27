@@ -4,11 +4,13 @@ from pathlib import Path
 from typing import Any, cast
 
 from coding_agent.models import ToolResult
-from coding_agent.security import resolve_workspace_path
+from coding_agent.security import PathSecurityError, resolve_workspace_path
 from coding_agent.tools.base import Tool, ToolContext
 
 _IGNORED_DIRECTORIES = {".git", ".coding-agent", ".venv", ".venv-verify"}
 _MAX_OUTPUT_CHARS = 40_000
+_MAX_INPUT_BYTES = 2_000_000
+_MAX_ENTRIES = 10_000
 
 
 def make_file_tools() -> list[Tool]:
@@ -95,27 +97,54 @@ def _list_files(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
         return ToolResult(False, error=f"directory does not exist: {supplied}")
 
     entries: list[str] = []
+    truncated = False
 
     def visit(directory: Path, remaining: int) -> None:
+        nonlocal truncated
         try:
             children = sorted(directory.iterdir(), key=lambda item: item.name.lower())
         except OSError as exc:
             entries.append(f"[unreadable: {exc.__class__.__name__}]")
             return
         for child in children:
+            if len(entries) >= _MAX_ENTRIES:
+                truncated = True
+                return
             if child.name in _IGNORED_DIRECTORIES:
                 continue
-            relative = _relative(child, context.workspace)
-            if child.is_dir():
+            if _is_reparse_point(child):
+                continue
+            try:
+                confined = resolve_workspace_path(
+                    context.workspace, _relative(child, context.workspace)
+                )
+            except PathSecurityError:
+                continue
+            relative = _relative(confined, context.workspace)
+            if confined.is_dir():
                 entries.append(f"{relative}/")
                 if remaining > 1:
-                    visit(child, remaining - 1)
+                    visit(confined, remaining - 1)
+                    if truncated:
+                        return
             else:
                 entries.append(relative)
 
     visit(target, depth)
     output = _clip("\n".join(entries))
-    return ToolResult(True, output=output, metadata={"entries": len(entries)})
+    return ToolResult(
+        True,
+        output=output,
+        metadata={"entries": len(entries), "truncated": truncated},
+    )
+
+
+def _is_reparse_point(path: Path) -> bool:
+    try:
+        attributes = getattr(path.lstat(), "st_file_attributes", 0)
+    except OSError:
+        return True
+    return path.is_symlink() or bool(attributes & 0x400)
 
 
 def _read_file(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
@@ -123,6 +152,11 @@ def _read_file(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
     target = resolve_workspace_path(context.workspace, supplied)
     if not target.is_file():
         return ToolResult(False, error=f"file does not exist: {supplied}")
+    if target.stat().st_size > _MAX_INPUT_BYTES:
+        return ToolResult(
+            False,
+            error=f"file is too large to read safely: {supplied}",
+        )
     try:
         text = target.read_text(encoding="utf-8")
     except UnicodeDecodeError:

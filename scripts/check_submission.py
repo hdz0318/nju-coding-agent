@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import re
+import shutil
+import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +40,7 @@ class ReadmeValidation:
 @dataclass(frozen=True, slots=True)
 class VideoValidation:
     size_bytes: int
+    duration_seconds: float
 
 
 def count_han_characters(text: str) -> int:
@@ -70,7 +75,55 @@ def validate_video(path: Path) -> VideoValidation:
     size = path.stat().st_size
     if size > _MAX_VIDEO_BYTES:
         raise SubmissionValidationError(f"视频大小为 {size} 字节，超过 200 MiB 限制")
-    return VideoValidation(size)
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is None:
+        raise SubmissionValidationError("无法验证视频：系统未安装 ffprobe")
+    completed = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=format_name,duration:stream=codec_type,codec_name",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise SubmissionValidationError("视频不是有效 MP4 文件")
+    try:
+        probe: object = json.loads(completed.stdout)
+        if not isinstance(probe, dict):
+            raise ValueError
+        format_value = probe.get("format")
+        streams_value = probe.get("streams")
+        if not isinstance(format_value, dict) or not isinstance(streams_value, list):
+            raise ValueError
+        format_name = format_value.get("format_name")
+        duration_value = format_value.get("duration")
+        if not isinstance(format_name, str) or "mp4" not in format_name.split(","):
+            raise ValueError
+        if not any(
+            isinstance(stream, dict) and stream.get("codec_type") == "video"
+            for stream in streams_value
+        ):
+            raise ValueError
+        duration = float(duration_value)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        raise SubmissionValidationError("视频不是有效 MP4 文件") from None
+    if not math.isfinite(duration) or duration <= 0:
+        raise SubmissionValidationError("视频时长无效")
+    if duration > 120:
+        raise SubmissionValidationError(
+            f"视频时长为 {duration:.3f} 秒，超过 120 秒限制"
+        )
+    return VideoValidation(size, duration)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -86,7 +139,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if arguments.video is not None:
             video = validate_video(arguments.video)
-            print(f"Video: PASS ({video.size_bytes} bytes)")
+            print(
+                f"Video: PASS ({video.size_bytes} bytes, "
+                f"{video.duration_seconds:.3f} seconds)"
+            )
     except SubmissionValidationError as error:
         print(f"FAIL: {error}")
         return 1
