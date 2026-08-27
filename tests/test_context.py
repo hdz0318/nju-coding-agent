@@ -18,9 +18,7 @@ def tool_group(index: int, output_size: int = 250) -> list[Message]:
         Message(
             Role.ASSISTANT,
             f"Inspecting file {index}",
-            tool_calls=(
-                ToolCall(call_id, "read_file", {"path": f"file-{index}.py"}),
-            ),
+            tool_calls=(ToolCall(call_id, "read_file", {"path": f"file-{index}.py"}),),
         ),
         Message(
             Role.TOOL,
@@ -85,9 +83,7 @@ def test_compaction_preserves_tool_groups() -> None:
 
     report = conversation.compact()
 
-    ids = {
-        call.id for message in conversation.messages for call in message.tool_calls
-    }
+    ids = {call.id for message in conversation.messages for call in message.tool_calls}
     assert all(
         message.tool_call_id in ids
         for message in conversation.messages

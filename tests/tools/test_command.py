@@ -30,9 +30,7 @@ def test_classifies_read_only_commands_as_safe(command: str, tmp_path: Path) -> 
         "Get-Content C:\\Windows\\win.ini",
     ],
 )
-def test_classifies_dangerous_commands_as_blocked(
-    command: str, tmp_path: Path
-) -> None:
+def test_classifies_dangerous_commands_as_blocked(command: str, tmp_path: Path) -> None:
     assert classify_command(command, tmp_path) is CommandRisk.BLOCKED
 
 

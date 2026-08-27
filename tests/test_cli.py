@@ -127,4 +127,3 @@ def test_sessions_command_does_not_require_api_key(tmp_path: Path) -> None:
 
     assert code == 0
     assert "No sessions" in stream.getvalue()
-

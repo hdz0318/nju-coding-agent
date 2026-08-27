@@ -35,4 +35,3 @@ def test_rejects_symlink_escape(tmp_path: Path) -> None:
 
     with pytest.raises(PathSecurityError):
         resolve_workspace_path(workspace, "link/secret.txt")
-

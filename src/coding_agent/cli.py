@@ -154,9 +154,7 @@ def _make_agent(
             console.print(f"[dim]result {payload.get('name')}: {state}[/dim]")
         elif event == "compaction":
             removed = payload.get("removed_characters")
-            console.print(
-                f"[dim]context compacted: -{removed} chars[/dim]"
-            )
+            console.print(f"[dim]context compacted: -{removed} chars[/dim]")
 
     return Agent(
         provider=provider,

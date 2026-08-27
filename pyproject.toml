@@ -40,9 +40,9 @@ line-length = 88
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+allowed-confusables = ["，", "："]
 
 [tool.pyright]
 pythonVersion = "3.11"
 typeCheckingMode = "strict"
 include = ["src"]
-

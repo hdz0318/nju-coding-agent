@@ -48,10 +48,14 @@ class Config:
             raise ConfigError("CODING_AGENT_API_KEY is required")
 
         resolved_url = (
-            base_url
-            or source.get("CODING_AGENT_BASE_URL")
-            or "https://api.openai.com/v1"
-        ).strip().rstrip("/")
+            (
+                base_url
+                or source.get("CODING_AGENT_BASE_URL")
+                or "https://api.openai.com/v1"
+            )
+            .strip()
+            .rstrip("/")
+        )
         resolved_model = (
             model or source.get("CODING_AGENT_MODEL") or "gpt-4.1-mini"
         ).strip()

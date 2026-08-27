@@ -36,9 +36,7 @@ def test_search_reports_no_matches(tmp_path: Path) -> None:
     registry = ToolRegistry([make_search_tool()])
 
     result = registry.execute(
-        ToolCall(
-            "1", "search_text", {"query": "missing", "path": ".", "glob": "*"}
-        ),
+        ToolCall("1", "search_text", {"query": "missing", "path": ".", "glob": "*"}),
         context(tmp_path),
     )
 
@@ -60,4 +58,3 @@ def test_search_rejects_path_escape(tmp_path: Path) -> None:
 
     assert not result.ok
     assert "workspace" in (result.error or "")
-

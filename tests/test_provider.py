@@ -20,8 +20,7 @@ def make_provider(
     max_retries: int = 0,
 ) -> OpenAICompatibleProvider:
     transport = httpx.MockTransport(
-        handler
-        or (lambda _request: httpx.Response(200, json={"choices": []}))
+        handler or (lambda _request: httpx.Response(200, json={"choices": []}))
     )
     return OpenAICompatibleProvider(
         base_url="https://example.test/v1",
@@ -229,9 +228,7 @@ def test_complete_retries_rate_limit_then_succeeds() -> None:
         attempts += 1
         if attempts == 1:
             return httpx.Response(429, json={"error": {"message": "slow down"}})
-        return httpx.Response(
-            200, json={"choices": [{"message": {"content": "ok"}}]}
-        )
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
     turn = make_provider(handler, max_retries=1).complete(
         [Message(Role.USER, "work")], []
@@ -253,9 +250,7 @@ def test_complete_does_not_retry_authentication_error_or_leak_key() -> None:
         )
 
     with pytest.raises(ProviderError) as captured:
-        make_provider(handler, max_retries=3).complete(
-            [Message(Role.USER, "work")], []
-        )
+        make_provider(handler, max_retries=3).complete([Message(Role.USER, "work")], [])
 
     assert attempts == 1
     assert "top-secret" not in str(captured.value)

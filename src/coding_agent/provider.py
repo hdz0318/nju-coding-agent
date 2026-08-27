@@ -50,9 +50,7 @@ def messages_to_wire(messages: Sequence[Message]) -> list[dict[str, Any]]:
             ]
         if message.role is Role.TOOL:
             if not message.tool_call_id or not message.name:
-                raise ProviderError(
-                    "tool messages require both tool_call_id and name"
-                )
+                raise ProviderError("tool messages require both tool_call_id and name")
             wire["tool_call_id"] = message.tool_call_id
         wire_messages.append(wire)
     return wire_messages

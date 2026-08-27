@@ -26,4 +26,3 @@ def resolve_workspace_path(workspace: Path, supplied: str) -> Path:
     if os.path.normcase(str(common)) != os.path.normcase(str(base)):
         raise PathSecurityError(f"path is outside the workspace: {supplied}")
     return target
-
