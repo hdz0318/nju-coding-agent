@@ -426,6 +426,102 @@ def test_success_on_different_inspection_target_does_not_clear_failure(
     assert result.reason is TerminationReason.MAX_STEPS
 
 
+def test_corrected_read_on_same_target_clears_failure(tmp_path: Path) -> None:
+    read_tool = Tool(
+        "read_file",
+        "read",
+        {"type": "object", "properties": {}, "additionalProperties": True},
+        lambda arguments, _context: ToolResult(
+            arguments.get("end_line", 0) >= arguments.get("start_line", 0),
+            output="ok",
+            error=(
+                None
+                if arguments.get("end_line", 0) >= arguments.get("start_line", 0)
+                else "invalid line range"
+            ),
+        ),
+    )
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(
+                None,
+                (
+                    ToolCall(
+                        "1",
+                        "read_file",
+                        {"path": "same.py", "start_line": 3, "end_line": 1},
+                    ),
+                ),
+            ),
+            AssistantTurn(
+                None,
+                (
+                    ToolCall(
+                        "2",
+                        "read_file",
+                        {"path": "same.py", "start_line": 1, "end_line": 1},
+                    ),
+                ),
+            ),
+            AssistantTurn("done", ()),
+        ]
+    )
+
+    result = make_agent(
+        tmp_path,
+        provider,
+        registry=ToolRegistry([read_tool]),
+    ).run("read same.py")
+
+    assert result.reason is TerminationReason.COMPLETED
+
+
+def test_corrected_search_on_same_target_clears_failure(tmp_path: Path) -> None:
+    search_tool = Tool(
+        "search_text",
+        "search",
+        {"type": "object", "properties": {}, "additionalProperties": True},
+        lambda arguments, _context: ToolResult(
+            bool(arguments.get("query")),
+            output="ok",
+            error=None if arguments.get("query") else "empty query",
+        ),
+    )
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(
+                None,
+                (
+                    ToolCall(
+                        "1",
+                        "search_text",
+                        {"path": ".", "glob": "*.py", "query": ""},
+                    ),
+                ),
+            ),
+            AssistantTurn(
+                None,
+                (
+                    ToolCall(
+                        "2",
+                        "search_text",
+                        {"path": ".", "glob": "*.py", "query": "needle"},
+                    ),
+                ),
+            ),
+            AssistantTurn("done", ()),
+        ]
+    )
+
+    result = make_agent(
+        tmp_path,
+        provider,
+        registry=ToolRegistry([search_tool]),
+    ).run("search workspace")
+
+    assert result.reason is TerminationReason.COMPLETED
+
+
 def test_successful_known_tool_recovers_unknown_tool_protocol_error(
     tmp_path: Path,
 ) -> None:

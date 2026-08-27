@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -282,3 +283,86 @@ def test_recognizes_verification_inside_safe_uv_run_wrapper(
 
 def test_ruff_exit_zero_cannot_record_successful_lint_verification() -> None:
     assert verification_kind_for_command("ruff check bad.py --exit-zero") is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mvn test -DskipTests",
+        "mvn test -Dmaven.test.skip=true",
+        "gradle test -x test",
+        "gradle test --exclude-task test",
+        "npm test -- --listTests",
+    ],
+)
+def test_skipped_or_list_only_test_commands_are_not_verification(
+    command: str,
+) -> None:
+    assert verification_kind_for_command(command) is None
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("uv run --python 3.11 python -m pytest -q", VerificationKind.TEST),
+        ("uv run --isolated -- ruff check .", VerificationKind.LINT),
+        ("uv run --with pytest python -m pytest -q", VerificationKind.TEST),
+        (
+            "uv run --directory project pyright src",
+            VerificationKind.TYPE_CHECK,
+        ),
+    ],
+)
+def test_recognizes_verification_inside_uv_wrapper_value_options(
+    command: str, expected: VerificationKind
+) -> None:
+    assert verification_kind_for_command(command) is expected
+
+
+def test_go_filter_that_executes_zero_tests_is_not_verification(
+    tmp_path: Path,
+) -> None:
+    if shutil.which("go") is None:
+        pytest.skip("Go is required for the zero-test verification regression")
+    (tmp_path / "go.mod").write_text("module example.com/verify\n\ngo 1.20\n")
+    (tmp_path / "main_test.go").write_text(
+        "package verify\n\n"
+        'import "testing"\n\n'
+        'func TestFails(t *testing.T) { t.Fatal("must run") }\n',
+        encoding="utf-8",
+    )
+    registry = ToolRegistry([make_command_tool()])
+
+    result = registry.execute(
+        ToolCall(
+            "1",
+            "run_command",
+            {"command": "go test -v -run NeverMatches"},
+        ),
+        make_context(tmp_path),
+    )
+
+    assert result.ok
+    assert "no tests to run" in result.output.lower()
+    assert result.metadata["verification_kind"] is None
+
+
+def test_go_verbose_run_with_executed_test_records_verification(
+    tmp_path: Path,
+) -> None:
+    if shutil.which("go") is None:
+        pytest.skip("Go is required for the test-evidence regression")
+    (tmp_path / "go.mod").write_text("module example.com/verify\n\ngo 1.20\n")
+    (tmp_path / "main_test.go").write_text(
+        'package verify\n\nimport "testing"\n\nfunc TestPasses(t *testing.T) {}\n',
+        encoding="utf-8",
+    )
+    registry = ToolRegistry([make_command_tool()])
+
+    result = registry.execute(
+        ToolCall("1", "run_command", {"command": "go test -v"}),
+        make_context(tmp_path),
+    )
+
+    assert result.ok
+    assert result.metadata["verification_kind"] == "test"

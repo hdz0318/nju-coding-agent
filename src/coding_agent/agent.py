@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -329,9 +330,23 @@ class _ExecutionState:
 
 
 def _failure_key(call: ToolCall) -> str:
-    if call.name in {"write_file", "replace_in_file"}:
+    if call.name in {
+        "list_files",
+        "read_file",
+        "search_text",
+        "write_file",
+        "replace_in_file",
+    }:
         path = call.arguments.get("path")
-        return f"workspace_write:{path}" if isinstance(path, str) else call.name
+        if isinstance(path, str):
+            normalized_path = os.path.normcase(os.path.normpath(path))
+            operation = (
+                "workspace_write"
+                if call.name in {"write_file", "replace_in_file"}
+                else call.name
+            )
+            return f"{operation}:{normalized_path}"
+        return call.name
     arguments = json.dumps(
         call.arguments,
         ensure_ascii=False,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import time
 from enum import StrEnum
@@ -61,14 +62,50 @@ _SAFE_PATTERNS = (
 
 _NON_EXECUTING_VERIFICATION_OPTION = re.compile(
     r"(?:^|\s)(?:--help|-h|/\?|--version|--collect-only|--co|"
-    r"--list-tests|--list|--dry-run|--exit-zero|--if-present|--no-run)"
-    r"(?:\s|$)",
+    r"--list-tests|--listtests|--list|--dry-run|--exit-zero|--if-present|"
+    r"--no-run|--skip-tests|-dskiptests(?:=true)?|"
+    r"-dmaven\.test\.skip(?:=true)?)(?:\s|$)|"
+    r"(?:^|\s)(?:-x|--exclude-task)\s+test(?:\s|$)",
     re.IGNORECASE,
 )
-_UV_RUN_WRAPPER = re.compile(
-    r"^uv\s+run\s+"
-    r"(?:(?:--no-sync|--locked|--frozen|--offline|--no-project|--active|"
-    r"--exact|--quiet|-q)\s+)*(?P<command>.+)$",
+_UV_RUN_FLAG_OPTIONS = {
+    "--active",
+    "--all-extras",
+    "--compile-bytecode",
+    "--exact",
+    "--frozen",
+    "--isolated",
+    "--locked",
+    "--no-config",
+    "--no-dev",
+    "--no-editable",
+    "--no-project",
+    "--no-sync",
+    "--offline",
+    "--quiet",
+    "-q",
+}
+_UV_RUN_VALUE_OPTIONS = {
+    "--config-file",
+    "--default-index",
+    "--directory",
+    "--env-file",
+    "--exclude-newer",
+    "--index",
+    "--index-strategy",
+    "--link-mode",
+    "--package",
+    "--prerelease",
+    "--project",
+    "--python",
+    "--resolution",
+    "--with",
+    "--with-editable",
+    "--with-requirements",
+    "-p",
+}
+_UV_RUN_PREFIX = re.compile(
+    r"^uv\s+run(?:\s|$)",
     re.IGNORECASE,
 )
 _VERIFICATION_PATTERNS: tuple[tuple[VerificationKind, str], ...] = (
@@ -131,12 +168,13 @@ def classify_command(command: str, workspace: Path) -> CommandRisk:
 
 
 def verification_kind_for_command(command: str) -> VerificationKind | None:
-    normalized = command.strip().casefold()
-    if not normalized or _contains_dynamic_or_composed_syntax(command):
+    stripped = command.strip()
+    if not stripped or _contains_dynamic_or_composed_syntax(command):
         return None
-    wrapper = _UV_RUN_WRAPPER.fullmatch(normalized)
-    if wrapper is not None:
-        normalized = wrapper.group("command").strip()
+    unwrapped = _unwrap_uv_run(stripped)
+    if _UV_RUN_PREFIX.match(stripped) and unwrapped is None:
+        return None
+    normalized = (unwrapped or stripped).casefold()
     if _NON_EXECUTING_VERIFICATION_OPTION.search(normalized):
         return None
     for kind, pattern in _VERIFICATION_PATTERNS:
@@ -148,7 +186,7 @@ def verification_kind_for_command(command: str) -> VerificationKind | None:
 def _has_verification_evidence(
     command: str, kind: VerificationKind, output: str
 ) -> bool:
-    normalized = command.casefold()
+    normalized = (_unwrap_uv_run(command) or command).casefold()
     if kind is not VerificationKind.TEST:
         return True
     if "unittest" in normalized:
@@ -159,7 +197,64 @@ def _has_verification_evidence(
     if "pytest" in normalized:
         matches = re.findall(r"\b(\d+)\s+passed\b", output, re.IGNORECASE)
         return bool(matches and max(int(value) for value in matches) > 0)
-    return bool(output.strip())
+    if re.match(r"^go\s+test(?:\s|$)", normalized):
+        return bool(
+            re.search(r"^=== RUN\s+\S+", output, re.MULTILINE)
+            and re.search(r"^--- PASS:\s+\S+", output, re.MULTILINE)
+        )
+    if re.match(r"^(?:npm|pnpm)\s+test(?:\s|$)", normalized) or re.match(
+        r"^yarn\s+test(?:\s|$)", normalized
+    ):
+        matches = re.findall(r"\b(\d+)\s+(?:passed|passing)\b", output, re.I)
+        return bool(matches and max(int(value) for value in matches) > 0)
+    if re.match(r"^cargo\s+test(?:\s|$)", normalized):
+        matches = re.findall(r"test result:\s+ok\.\s+(\d+)\s+passed", output, re.I)
+        return bool(matches and max(int(value) for value in matches) > 0)
+    if re.match(r"^dotnet\s+test(?:\s|$)", normalized):
+        matches = re.findall(r"\bPassed:\s*(\d+)\b", output, re.I)
+        return bool(matches and max(int(value) for value in matches) > 0)
+    if re.match(r"^mvn\s+test(?:\s|$)", normalized):
+        matches = re.findall(r"\bTests run:\s*(\d+)\b", output, re.I)
+        return bool(matches and max(int(value) for value in matches) > 0)
+    if re.match(r"^gradle\s+test(?:\s|$)", normalized):
+        matches = re.findall(r"\b(\d+)\s+tests? completed\b", output, re.I)
+        return bool(matches and max(int(value) for value in matches) > 0)
+    return False
+
+
+def _unwrap_uv_run(command: str) -> str | None:
+    try:
+        tokens = shlex.split(command, posix=False)
+    except ValueError:
+        return None
+    if len(tokens) < 3 or [token.casefold() for token in tokens[:2]] != ["uv", "run"]:
+        return None
+
+    index = 2
+    while index < len(tokens):
+        token = tokens[index]
+        normalized = token.casefold()
+        if normalized == "--":
+            index += 1
+            break
+        if not normalized.startswith("-"):
+            break
+        name, separator, _value = normalized.partition("=")
+        if name in _UV_RUN_FLAG_OPTIONS and not separator:
+            index += 1
+            continue
+        if name in _UV_RUN_VALUE_OPTIONS:
+            if separator:
+                index += 1
+                continue
+            if index + 1 >= len(tokens):
+                return None
+            index += 2
+            continue
+        return None
+    if index >= len(tokens):
+        return None
+    return " ".join(tokens[index:])
 
 
 def _contains_dynamic_or_composed_syntax(command: str) -> bool:
