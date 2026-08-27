@@ -285,6 +285,27 @@ def test_ruff_exit_zero_cannot_record_successful_lint_verification() -> None:
     assert verification_kind_for_command("ruff check bad.py --exit-zero") is None
 
 
+@pytest.mark.parametrize("option", ["--show-settings", "--show-files"])
+def test_ruff_display_modes_cannot_record_lint_verification(
+    tmp_path: Path, option: str
+) -> None:
+    (tmp_path / "bad.py").write_text("import os\n", encoding="utf-8")
+    registry = ToolRegistry([make_command_tool()])
+
+    result = registry.execute(
+        ToolCall(
+            "1",
+            "run_command",
+            {"command": f"ruff check bad.py {option}"},
+        ),
+        make_context(tmp_path),
+    )
+
+    assert result.ok
+    assert result.output.strip()
+    assert result.metadata["verification_kind"] is None
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -311,6 +332,11 @@ def test_skipped_or_list_only_test_commands_are_not_verification(
             "uv run --directory project pyright src",
             VerificationKind.TYPE_CHECK,
         ),
+        ("uv run --extra dev pytest -q", VerificationKind.TEST),
+        ("uv run --group test python -m pytest -q", VerificationKind.TEST),
+        ("uv run -w pytest pytest -q", VerificationKind.TEST),
+        ("uv run --all-groups pyright src", VerificationKind.TYPE_CHECK),
+        ("uv run --extra=dev -- pytest -q", VerificationKind.TEST),
     ],
 )
 def test_recognizes_verification_inside_uv_wrapper_value_options(
@@ -361,6 +387,27 @@ def test_go_verbose_run_with_executed_test_records_verification(
 
     result = registry.execute(
         ToolCall("1", "run_command", {"command": "go test -v"}),
+        make_context(tmp_path),
+    )
+
+    assert result.ok
+    assert result.metadata["verification_kind"] == "test"
+
+
+def test_go_standard_run_with_executed_test_records_verification(
+    tmp_path: Path,
+) -> None:
+    if shutil.which("go") is None:
+        pytest.skip("Go is required for the test-evidence regression")
+    (tmp_path / "go.mod").write_text("module example.com/verify\n\ngo 1.20\n")
+    (tmp_path / "main_test.go").write_text(
+        'package verify\n\nimport "testing"\n\nfunc TestPasses(t *testing.T) {}\n',
+        encoding="utf-8",
+    )
+    registry = ToolRegistry([make_command_tool()])
+
+    result = registry.execute(
+        ToolCall("1", "run_command", {"command": "go test"}),
         make_context(tmp_path),
     )
 

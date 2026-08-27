@@ -63,7 +63,7 @@ _SAFE_PATTERNS = (
 _NON_EXECUTING_VERIFICATION_OPTION = re.compile(
     r"(?:^|\s)(?:--help|-h|/\?|--version|--collect-only|--co|"
     r"--list-tests|--listtests|--list|--dry-run|--exit-zero|--if-present|"
-    r"--no-run|--skip-tests|-dskiptests(?:=true)?|"
+    r"--no-run|--show-files|--show-settings|--skip-tests|-dskiptests(?:=true)?|"
     r"-dmaven\.test\.skip(?:=true)?)(?:\s|$)|"
     r"(?:^|\s)(?:-x|--exclude-task)\s+test(?:\s|$)",
     re.IGNORECASE,
@@ -71,38 +71,89 @@ _NON_EXECUTING_VERIFICATION_OPTION = re.compile(
 _UV_RUN_FLAG_OPTIONS = {
     "--active",
     "--all-extras",
+    "--all-groups",
+    "--all-packages",
     "--compile-bytecode",
     "--exact",
     "--frozen",
     "--isolated",
     "--locked",
+    "--managed-python",
+    "--module",
+    "--native-tls",
+    "--no-binary",
+    "--no-build",
+    "--no-build-isolation",
+    "--no-cache",
     "--no-config",
+    "--no-default-groups",
     "--no-dev",
     "--no-editable",
+    "--no-env-file",
+    "--no-index",
+    "--no-managed-python",
     "--no-project",
+    "--no-progress",
+    "--no-python-downloads",
+    "--no-sources",
     "--no-sync",
     "--offline",
+    "--only-dev",
     "--quiet",
+    "--refresh",
+    "--reinstall",
+    "--upgrade",
+    "-m",
+    "-n",
     "-q",
+    "-u",
+    "-v",
 }
 _UV_RUN_VALUE_OPTIONS = {
+    "--allow-insecure-host",
+    "--cache-dir",
+    "--color",
     "--config-file",
+    "--config-setting",
+    "--config-settings-package",
     "--default-index",
     "--directory",
     "--env-file",
+    "--exclude-newer-package",
     "--exclude-newer",
+    "--extra",
+    "--extra-index-url",
+    "--find-links",
+    "--fork-strategy",
+    "--group",
     "--index",
+    "--index-url",
     "--index-strategy",
+    "--keyring-provider",
     "--link-mode",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-extra",
+    "--no-group",
+    "--only-group",
     "--package",
     "--prerelease",
     "--project",
     "--python",
+    "--python-platform",
+    "--refresh-package",
+    "--reinstall-package",
     "--resolution",
+    "--upgrade-package",
     "--with",
     "--with-editable",
     "--with-requirements",
+    "-c",
+    "-f",
+    "-i",
     "-p",
+    "-w",
 }
 _UV_RUN_PREFIX = re.compile(
     r"^uv\s+run(?:\s|$)",
@@ -198,10 +249,14 @@ def _has_verification_evidence(
         matches = re.findall(r"\b(\d+)\s+passed\b", output, re.IGNORECASE)
         return bool(matches and max(int(value) for value in matches) > 0)
     if re.match(r"^go\s+test(?:\s|$)", normalized):
-        return bool(
+        if re.search(r"no tests to run|\[no test files\]", output, re.I):
+            return False
+        verbose_evidence = bool(
             re.search(r"^=== RUN\s+\S+", output, re.MULTILINE)
             and re.search(r"^--- PASS:\s+\S+", output, re.MULTILINE)
         )
+        package_evidence = bool(re.search(r"^ok\s+\S+\s+\S+", output, re.MULTILINE))
+        return verbose_evidence or package_evidence
     if re.match(r"^(?:npm|pnpm)\s+test(?:\s|$)", normalized) or re.match(
         r"^yarn\s+test(?:\s|$)", normalized
     ):
@@ -240,7 +295,9 @@ def _unwrap_uv_run(command: str) -> str | None:
         if not normalized.startswith("-"):
             break
         name, separator, _value = normalized.partition("=")
-        if name in _UV_RUN_FLAG_OPTIONS and not separator:
+        if (
+            name in _UV_RUN_FLAG_OPTIONS or re.fullmatch(r"-[qv]+", name)
+        ) and not separator:
             index += 1
             continue
         if name in _UV_RUN_VALUE_OPTIONS:
