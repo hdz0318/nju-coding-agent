@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+import io
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+
+from coding_agent.cli import main
+from coding_agent.models import AssistantTurn, Message, ToolCall
+from coding_agent.provider import ProviderError
+
+
+class FakeProvider:
+    def __init__(self, turns: list[AssistantTurn | BaseException]) -> None:
+        self.turns = turns
+
+    def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+    ) -> AssistantTurn:
+        del messages, tools
+        turn = self.turns.pop(0)
+        if isinstance(turn, BaseException):
+            raise turn
+        return turn
+
+
+def output_console() -> tuple[Console, io.StringIO]:
+    stream = io.StringIO()
+    return Console(file=stream, color_system=None, force_terminal=False), stream
+
+
+def test_help_exits_zero_without_api_key(capsys: Any) -> None:
+    code = main(["--help"], environ={})
+
+    assert code == 0
+    assert "coding-agent" in capsys.readouterr().out
+
+
+def test_run_requires_api_key(tmp_path: Path) -> None:
+    console, stream = output_console()
+
+    code = main(
+        ["run", "work", "--workspace", str(tmp_path)],
+        environ={},
+        console=console,
+    )
+
+    assert code == 2
+    assert "CODING_AGENT_API_KEY" in stream.getvalue()
+
+
+def test_completed_run_exits_zero_and_prints_result(tmp_path: Path) -> None:
+    console, stream = output_console()
+    provider = FakeProvider([AssistantTurn("all done", ())])
+
+    code = main(
+        ["run", "work", "--workspace", str(tmp_path)],
+        environ={"CODING_AGENT_API_KEY": "secret"},
+        provider_factory=lambda _config: provider,
+        console=console,
+    )
+
+    assert code == 0
+    assert "all done" in stream.getvalue()
+
+
+def test_step_limit_exits_three(tmp_path: Path) -> None:
+    console, _stream = output_console()
+    provider = FakeProvider(
+        [AssistantTurn(None, (ToolCall("1", "list_files", {"path": ".", "depth": 1}),))]
+    )
+
+    code = main(
+        ["run", "loop", "--workspace", str(tmp_path), "--max-steps", "1"],
+        environ={"CODING_AGENT_API_KEY": "secret"},
+        provider_factory=lambda _config: provider,
+        console=console,
+    )
+
+    assert code == 3
+
+
+def test_provider_failure_exits_four(tmp_path: Path) -> None:
+    console, stream = output_console()
+    provider = FakeProvider([ProviderError("offline")])
+
+    code = main(
+        ["run", "work", "--workspace", str(tmp_path)],
+        environ={"CODING_AGENT_API_KEY": "secret"},
+        provider_factory=lambda _config: provider,
+        console=console,
+    )
+
+    assert code == 4
+    assert "offline" in stream.getvalue()
+
+
+def test_unicode_workspace_reaches_provider(tmp_path: Path) -> None:
+    workspace = tmp_path / "中文项目"
+    workspace.mkdir()
+    console, _stream = output_console()
+    provider = FakeProvider([AssistantTurn("完成", ())])
+
+    code = main(
+        ["run", "任务", "--workspace", str(workspace)],
+        environ={"CODING_AGENT_API_KEY": "secret"},
+        provider_factory=lambda _config: provider,
+        console=console,
+    )
+
+    assert code == 0
+    assert (workspace / ".coding-agent" / "sessions").is_dir()
+
+
+def test_sessions_command_does_not_require_api_key(tmp_path: Path) -> None:
+    console, stream = output_console()
+
+    code = main(
+        ["sessions", "--workspace", str(tmp_path)],
+        environ={},
+        console=console,
+    )
+
+    assert code == 0
+    assert "No sessions" in stream.getvalue()
+

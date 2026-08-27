@@ -1,0 +1,247 @@
+from __future__ import annotations
+
+import argparse
+import os
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+
+from rich.console import Console
+from rich.table import Table
+
+from coding_agent.agent import Agent
+from coding_agent.config import Config, ConfigError
+from coding_agent.models import RunResult, TerminationReason
+from coding_agent.provider import OpenAICompatibleProvider, Provider
+from coding_agent.session import Session, SessionStore
+from coding_agent.tools.base import ToolContext, ToolRegistry
+from coding_agent.tools.command import make_command_tool
+from coding_agent.tools.files import make_file_tools
+from coding_agent.tools.search import make_search_tool
+
+ProviderFactory = Callable[[Config], Provider]
+InputFunction = Callable[[str], str]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="coding-agent",
+        description="A local coding agent built without an agent framework.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = subparsers.add_parser("run", help="run one coding task")
+    run_parser.add_argument("task", help="programming task for the agent")
+    _add_runtime_options(run_parser)
+
+    chat_parser = subparsers.add_parser("chat", help="run tasks interactively")
+    _add_runtime_options(chat_parser)
+
+    sessions_parser = subparsers.add_parser(
+        "sessions", help="list saved local sessions"
+    )
+    sessions_parser.add_argument("--workspace", default=str(Path.cwd()))
+
+    resume_parser = subparsers.add_parser(
+        "resume", help="continue an unfinished session"
+    )
+    resume_parser.add_argument("session_id")
+    _add_runtime_options(resume_parser)
+    return parser
+
+
+def _add_runtime_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--workspace", default=str(Path.cwd()))
+    parser.add_argument("--model")
+    parser.add_argument("--base-url")
+    parser.add_argument("--max-steps", type=int, default=30)
+    parser.add_argument("--context-budget", type=int, default=120_000)
+    parser.add_argument("--command-timeout", type=int, default=120)
+    parser.add_argument("--approval-mode", choices=("ask", "auto"), default="ask")
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    provider_factory: ProviderFactory | None = None,
+    console: Console | None = None,
+    input_fn: InputFunction = input,
+) -> int:
+    parser = build_parser()
+    try:
+        arguments = parser.parse_args(argv)
+    except SystemExit as exit_signal:
+        return int(exit_signal.code or 0)
+
+    output = console or Console()
+    workspace = Path(str(arguments.workspace)).expanduser().resolve()
+    if not workspace.is_dir():
+        output.print(f"[red]Workspace does not exist:[/red] {workspace}")
+        return 2
+    if arguments.command == "sessions":
+        return _list_sessions(workspace, output)
+
+    source = os.environ if environ is None else environ
+    try:
+        config = Config.from_env(
+            workspace=workspace,
+            environ=source,
+            base_url=arguments.base_url,
+            model=arguments.model,
+            max_steps=arguments.max_steps,
+            context_char_budget=arguments.context_budget,
+            command_timeout=arguments.command_timeout,
+            approval_mode=arguments.approval_mode,
+        )
+    except ConfigError as error:
+        output.print(f"[red]Configuration error:[/red] {error}")
+        return 2
+
+    factory = provider_factory or _make_provider
+    provider = factory(config)
+    store = SessionStore(config.workspace)
+    if arguments.command == "run":
+        result = _run_task(
+            str(arguments.task), config, provider, store.create(), output, input_fn
+        )
+        return _render_result(result, output)
+    if arguments.command == "chat":
+        return _chat(config, provider, store, output, input_fn)
+    if arguments.command == "resume":
+        try:
+            session = store.open(str(arguments.session_id))
+        except (ValueError, FileNotFoundError) as error:
+            output.print(f"[red]Cannot resume session:[/red] {error}")
+            return 2
+        messages = session.load_messages()
+        if len(messages) < 2:
+            output.print("[red]Session has no recoverable conversation.[/red]")
+            return 2
+        agent = _make_agent(config, provider, session, output, input_fn)
+        return _render_result(agent.resume(messages), output)
+    output.print("[red]Unknown command.[/red]")
+    return 2
+
+
+def _make_provider(config: Config) -> Provider:
+    return OpenAICompatibleProvider(
+        base_url=config.base_url,
+        api_key=config.api_key,
+        model=config.model,
+    )
+
+
+def _registry() -> ToolRegistry:
+    return ToolRegistry([*make_file_tools(), make_search_tool(), make_command_tool()])
+
+
+def _make_agent(
+    config: Config,
+    provider: Provider,
+    session: Session,
+    console: Console,
+    input_fn: InputFunction,
+) -> Agent:
+    def approve(reason: str) -> bool:
+        answer = input_fn(f"{reason}\nApprove? [y/N] ")
+        return answer.strip().lower() in {"y", "yes"}
+
+    def display_event(event: str, payload: Mapping[str, object]) -> None:
+        if event == "tool_call":
+            console.print(f"[cyan]tool[/cyan] {payload.get('name')}")
+        elif event == "tool_result":
+            state = "ok" if payload.get("ok") is True else "error"
+            console.print(f"[dim]result {payload.get('name')}: {state}[/dim]")
+        elif event == "compaction":
+            removed = payload.get("removed_characters")
+            console.print(
+                f"[dim]context compacted: -{removed} chars[/dim]"
+            )
+
+    return Agent(
+        provider=provider,
+        registry=_registry(),
+        tool_context=ToolContext(
+            config.workspace,
+            config.approval_mode,
+            approve,
+            config.command_timeout,
+        ),
+        session=session,
+        max_steps=config.max_steps,
+        context_char_budget=config.context_char_budget,
+        event_sink=display_event,
+    )
+
+
+def _run_task(
+    task: str,
+    config: Config,
+    provider: Provider,
+    session: Session,
+    console: Console,
+    input_fn: InputFunction,
+) -> RunResult:
+    console.print(f"[bold]Session[/bold] {session.session_id}")
+    return _make_agent(config, provider, session, console, input_fn).run(task)
+
+
+def _chat(
+    config: Config,
+    provider: Provider,
+    store: SessionStore,
+    console: Console,
+    input_fn: InputFunction,
+) -> int:
+    console.print("Interactive mode. Enter /exit to stop.")
+    while True:
+        try:
+            task = input_fn("task> ").strip()
+        except EOFError:
+            return 0
+        if task == "/exit":
+            return 0
+        if not task:
+            continue
+        result = _run_task(task, config, provider, store.create(), console, input_fn)
+        code = _render_result(result, console)
+        if code not in {0, 3}:
+            return code
+
+
+def _list_sessions(workspace: Path, console: Console) -> int:
+    sessions = SessionStore(workspace).list_sessions()
+    if not sessions:
+        console.print("No sessions found.")
+        return 0
+    table = Table("Session", "Updated (UTC)", "Events", "Resumable")
+    for info in sessions:
+        table.add_row(
+            info.session_id,
+            info.updated_at.strftime("%Y-%m-%d %H:%M:%S"),
+            str(info.event_count),
+            "yes" if info.resumable else "no",
+        )
+    console.print(table)
+    return 0
+
+
+def _render_result(result: RunResult, console: Console) -> int:
+    if result.reason is TerminationReason.COMPLETED:
+        console.print("\n[bold green]Completed[/bold green]")
+        console.print(result.final_text)
+        return 0
+    console.print(f"\n[bold yellow]{result.reason.value}[/bold yellow]")
+    console.print(result.final_text)
+    if result.reason in {
+        TerminationReason.MAX_STEPS,
+        TerminationReason.REPEATED_CALL,
+    }:
+        return 3
+    if result.reason is TerminationReason.PROVIDER_ERROR:
+        return 4
+    return 130
+
+
+def entrypoint() -> None:
+    raise SystemExit(main())
