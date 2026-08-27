@@ -337,6 +337,8 @@ def test_skipped_or_list_only_test_commands_are_not_verification(
         ("uv run -w pytest pytest -q", VerificationKind.TEST),
         ("uv run --all-groups pyright src", VerificationKind.TYPE_CHECK),
         ("uv run --extra=dev -- pytest -q", VerificationKind.TEST),
+        ("uv run --verbose pytest -q", VerificationKind.TEST),
+        ("uv run -vv pytest -q", VerificationKind.TEST),
     ],
 )
 def test_recognizes_verification_inside_uv_wrapper_value_options(
@@ -413,3 +415,25 @@ def test_go_standard_run_with_executed_test_records_verification(
 
     assert result.ok
     assert result.metadata["verification_kind"] == "test"
+
+
+def test_go_list_mode_does_not_record_verification(tmp_path: Path) -> None:
+    if shutil.which("go") is None:
+        pytest.skip("Go is required for the list-only verification regression")
+    (tmp_path / "go.mod").write_text("module example.com/verify\n\ngo 1.20\n")
+    (tmp_path / "main_test.go").write_text(
+        "package verify\n\n"
+        'import "testing"\n\n'
+        'func TestFails(t *testing.T) { t.Fatal("must run") }\n',
+        encoding="utf-8",
+    )
+    registry = ToolRegistry([make_command_tool()])
+
+    result = registry.execute(
+        ToolCall("1", "run_command", {"command": "go test -list ."}),
+        make_context(tmp_path),
+    )
+
+    assert result.ok
+    assert "TestFails" in result.output
+    assert result.metadata["verification_kind"] is None

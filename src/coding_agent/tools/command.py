@@ -63,7 +63,8 @@ _SAFE_PATTERNS = (
 _NON_EXECUTING_VERIFICATION_OPTION = re.compile(
     r"(?:^|\s)(?:--help|-h|/\?|--version|--collect-only|--co|"
     r"--list-tests|--listtests|--list|--dry-run|--exit-zero|--if-present|"
-    r"--no-run|--show-files|--show-settings|--skip-tests|-dskiptests(?:=true)?|"
+    r"-list(?:=\S*)?|--no-run|--show-files|--show-settings|--skip-tests|"
+    r"-dskiptests(?:=true)?|"
     r"-dmaven\.test\.skip(?:=true)?)(?:\s|$)|"
     r"(?:^|\s)(?:-x|--exclude-task)\s+test(?:\s|$)",
     re.IGNORECASE,
@@ -103,6 +104,7 @@ _UV_RUN_FLAG_OPTIONS = {
     "--refresh",
     "--reinstall",
     "--upgrade",
+    "--verbose",
     "-m",
     "-n",
     "-q",
