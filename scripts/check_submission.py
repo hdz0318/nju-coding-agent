@@ -76,25 +76,30 @@ def validate_video(path: Path) -> VideoValidation:
     if size > _MAX_VIDEO_BYTES:
         raise SubmissionValidationError(f"视频大小为 {size} 字节，超过 200 MB 限制")
     ffprobe = shutil.which("ffprobe")
-    if ffprobe is None:
-        raise SubmissionValidationError("无法验证视频：系统未安装 ffprobe")
-    completed = subprocess.run(
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-show_entries",
-            "format=format_name,duration:stream=codec_type,codec_name",
-            "-of",
-            "json",
-            str(path),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    ffmpeg = shutil.which("ffmpeg")
+    if ffprobe is None or ffmpeg is None:
+        raise SubmissionValidationError("无法验证视频：系统未安装 ffprobe/ffmpeg")
+    try:
+        completed = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=format_name,duration:stream=codec_type,codec_name",
+                "-of",
+                "json",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise SubmissionValidationError("视频探测超时") from None
     if completed.returncode != 0:
         raise SubmissionValidationError("视频不是有效 MP4 文件")
     try:
@@ -123,6 +128,30 @@ def validate_video(path: Path) -> VideoValidation:
         raise SubmissionValidationError(
             f"视频时长为 {duration:.3f} 秒，超过 120 秒限制"
         )
+    try:
+        decoded = subprocess.run(
+            [
+                ffmpeg,
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise SubmissionValidationError("视频帧解码超时") from None
+    if decoded.returncode != 0:
+        raise SubmissionValidationError("视频帧无法解码")
     return VideoValidation(size, duration)
 
 

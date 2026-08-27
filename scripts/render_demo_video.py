@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 from dataclasses import dataclass
@@ -12,6 +14,11 @@ from pathlib import Path
 from typing import Any, cast
 
 from PIL import Image, ImageDraw, ImageFont
+
+from coding_agent.agent import SYSTEM_PROMPT
+from coding_agent.context import ContextInvariantError, Conversation
+from coding_agent.models import Message, Role, ToolCall
+from coding_agent.session import SessionStore
 
 WIDTH = 1920
 HEIGHT = 1080
@@ -23,6 +30,21 @@ MUTED = "#9db2c7"
 CYAN = "#4dd7ff"
 GREEN = "#5ee6a8"
 AMBER = "#ffc96b"
+
+DEMO_TASK = (
+    "先查看工作区并阅读 calculator.py。只修改 calculator.py，修复 add 函数，"
+    "使现有测试通过，并禁止修改测试文件。使用 python -m unittest -v "
+    "test_calculator.py 运行测试，并且只能根据真实成功输出总结。"
+)
+FINAL_CALCULATOR = (
+    "def add(a: int, b: int) -> int:\n"
+    '    """Return the sum of two integers."""\n'
+    "    return a + b\n"
+)
+_PROTECTED_TEST_SHA256 = (
+    "8589796360f580f867da235f7140ca3d8138963c1533b222e689ce0be7876084"
+)
+_EXPECTED_MODEL = "qwen3:8b"
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,62 +160,166 @@ def _load_evidence(
     repository: Path, session_id: str
 ) -> tuple[list[dict[str, Any]], str]:
     workspace = repository / "tmp" / "demo-workspace"
-    session_path = workspace / ".coding-agent" / "sessions" / f"{session_id}.jsonl"
-    events: list[dict[str, Any]] = []
-    for line in session_path.read_text(encoding="utf-8").splitlines():
-        value: object = json.loads(line)
-        if not isinstance(value, dict):
-            raise ValueError("session event must be an object")
-        events.append(cast(dict[str, Any], value))
+    session = SessionStore(workspace).open(session_id)
+    session_path = session.path
+    events = list(session.load_events().events)
     if not events or events[-1].get("event") != "completed":
         raise ValueError("the selected live session did not complete")
 
+    started_events = [event for event in events if event.get("event") == "started"]
+    if len(started_events) != 1:
+        raise ValueError("live session must contain exactly one started event")
+    started_payload = started_events[0].get("payload")
+    if not isinstance(started_payload, dict):
+        raise ValueError("live session started payload is invalid")
+    if started_payload.get("task") != DEMO_TASK:
+        raise ValueError("live session task does not match the recorded demo")
+    if started_payload.get("workspace") != str(workspace.resolve()):
+        raise ValueError("live session workspace does not match the demo workspace")
+    if started_payload.get("model") != _EXPECTED_MODEL:
+        raise ValueError("live session model does not match qwen3:8b")
+
+    messages = session.load_messages()
+    try:
+        Conversation.from_messages(messages, 1_000_000)
+    except ContextInvariantError as error:
+        raise ValueError(f"live session message ordering is invalid: {error}") from None
+    if len(messages) < 3 or messages[0] != Message(Role.SYSTEM, SYSTEM_PROMPT):
+        raise ValueError("live session system prompt does not match the agent")
+    if messages[1] != Message(Role.USER, DEMO_TASK):
+        raise ValueError("live session user task does not match the recorded demo")
+
     calculator = (workspace / "calculator.py").read_text(encoding="utf-8")
-    if "return a + b" not in calculator or "return a - b" in calculator:
-        raise ValueError("calculator does not contain the verified fix")
+    if calculator != FINAL_CALCULATOR:
+        raise ValueError("calculator does not exactly match the verified fix")
     source_test = repository / "examples" / "buggy-calculator" / "test_calculator.py"
     demo_test = workspace / "test_calculator.py"
     source_hash = hashlib.sha256(source_test.read_bytes()).hexdigest()
     demo_hash = hashlib.sha256(demo_test.read_bytes()).hexdigest()
-    if source_hash != demo_hash:
-        raise ValueError("the live model modified the protected test file")
+    if source_hash != _PROTECTED_TEST_SHA256 or demo_hash != _PROTECTED_TEST_SHA256:
+        raise ValueError("the protected test file does not match its trusted SHA-256")
 
     tools: list[dict[str, Any]] = []
-    verification_output = ""
-    for event in events:
-        if event.get("event") != "message":
+    pending: list[ToolCall] = []
+    observed_calls: list[ToolCall] = []
+    for message in messages:
+        if message.role is Role.ASSISTANT and message.tool_calls:
+            if pending:
+                raise ValueError(
+                    "assistant tool calls overlap an unfinished tool group"
+                )
+            pending.extend(message.tool_calls)
+            observed_calls.extend(message.tool_calls)
             continue
-        payload = event.get("payload")
-        if not isinstance(payload, dict):
+        if message.role is not Role.TOOL:
+            if pending:
+                raise ValueError("assistant/tool ordering is incomplete")
             continue
-        message = payload.get("message")
-        if not isinstance(message, dict) or message.get("role") != "tool":
-            continue
-        result: object = json.loads(str(message.get("content", "{}")))
-        if not isinstance(result, dict):
-            continue
+        if not pending:
+            raise ValueError("tool result has no matching assistant call")
+        call = pending.pop(0)
+        if message.tool_call_id != call.id or message.name != call.name:
+            raise ValueError("assistant/tool pair ID or name does not match")
+        result: object = json.loads(message.content or "{}")
+        if not isinstance(result, dict) or not isinstance(result.get("metadata"), dict):
+            raise ValueError("tool result payload is incomplete")
         record = {
-            "name": str(message.get("name", "")),
+            "name": call.name,
             "ok": result.get("ok") is True,
             "output": str(result.get("output", "")),
+            "metadata": cast(dict[str, Any], result["metadata"]),
         }
         tools.append(record)
-        if record["name"] == "run_command" and record["ok"]:
-            verification_output = record["output"]
-    expected = ["list_files", "read_file", "write_file", "run_command"]
-    if [tool["name"] for tool in tools] != expected or not all(
+    if pending:
+        raise ValueError("assistant/tool ordering ends with pending calls")
+
+    expected_prefix = (
+        ToolCall("list", "list_files", {"path": ".", "depth": 1}),
+        ToolCall(
+            "read",
+            "read_file",
+            {"path": "calculator.py", "start_line": 1, "end_line": 100},
+        ),
+    )
+    expected_mutations = (
+        (
+            "write_file",
+            {"path": "calculator.py", "content": FINAL_CALCULATOR},
+        ),
+        (
+            "replace_in_file",
+            {
+                "path": "calculator.py",
+                "old": "    return a - b",
+                "new": "    return a + b",
+                "expected_replacements": 1,
+            },
+        ),
+    )
+    expected_final = (
+        ToolCall(
+            "test",
+            "run_command",
+            {
+                "command": "python -m unittest -v test_calculator.py",
+                "timeout_seconds": 10,
+            },
+        ),
+    )
+    observed_names_and_arguments = [
+        (call.name, call.arguments) for call in observed_calls
+    ]
+    common_prefix = [(call.name, call.arguments) for call in expected_prefix]
+    common_final = [(call.name, call.arguments) for call in expected_final]
+    valid_sequences = [
+        [*common_prefix, mutation, *common_final] for mutation in expected_mutations
+    ]
+    if observed_names_and_arguments not in valid_sequences or not all(
         tool["ok"] for tool in tools
     ):
         raise ValueError("live tool sequence does not match the verified run")
-    if "Ran 1 test" not in verification_output or "OK" not in verification_output:
-        raise ValueError("live session lacks successful unittest evidence")
+    run_metadata = cast(dict[str, Any], tools[-1]["metadata"])
+    if (
+        run_metadata.get("exit_code") != 0
+        or run_metadata.get("verification_kind") != "test"
+    ):
+        raise ValueError("live run_command lacks structured test verification")
+
+    independent = subprocess.run(
+        [sys.executable, "-m", "unittest", "-v", "test_calculator.py"],
+        cwd=workspace,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    verification_output = "\n".join(
+        part.rstrip()
+        for part in (independent.stdout, independent.stderr)
+        if part.rstrip()
+    )
+    if (
+        independent.returncode != 0
+        or "Ran 1 test" not in verification_output
+        or not any(line.strip() == "OK" for line in verification_output.splitlines())
+    ):
+        raise ValueError("independent unittest verification failed")
     raw = session_path.read_text(encoding="utf-8")
     if "local-placeholder" in raw:
         raise ValueError("session trace contains the local credential placeholder")
+    if len(events) != 13:
+        raise ValueError("live session must contain the expected 13 evidence events")
     return tools, verification_output
 
 
-def _slides(session_id: str, verification_output: str) -> list[Slide]:
+def _slides(
+    session_id: str,
+    verification_output: str,
+    mutation_tool: str,
+    project_test_count: int,
+) -> list[Slide]:
     short_session = session_id[:8]
     test_lines: tuple[str, ...] = tuple(
         f"> {line}"
@@ -278,8 +404,8 @@ def _slides(session_id: str, verification_output: str) -> list[Slide]:
                 "> result list_files: ok",
                 "> tool read_file",
                 "> result read_file: ok",
-                "> tool write_file",
-                "> result write_file: ok",
+                f"> tool {mutation_tool}",
+                f"> result {mutation_tool}: ok",
                 "> tool run_command",
                 "> result run_command: ok",
             ),
@@ -287,7 +413,7 @@ def _slides(session_id: str, verification_output: str) -> list[Slide]:
             (
                 "assistant(list_files) → tool(ok)",
                 "assistant(read_file) → tool(ok)",
-                "assistant(write_file) → tool(ok)",
+                f"assistant({mutation_tool}) → tool(ok)",
                 "assistant(run_command) → tool(ok)",
                 "assistant(final) → completed",
                 "JSONL 共 13 个事件，凭据未出现",
@@ -304,7 +430,7 @@ def _slides(session_id: str, verification_output: str) -> list[Slide]:
                 "> 3:     return a - b",
                 "模型看到行号与真实旧内容后再编辑",
             ),
-            "write_file 后",
+            f"{mutation_tool} 后",
             (
                 "> def add(a: int, b: int) -> int:",
                 '>     """Return the sum of two integers."""',
@@ -357,7 +483,7 @@ def _slides(session_id: str, verification_output: str) -> list[Slide]:
             "本地验收",
             (
                 "> scripts/verify.ps1",
-                "125 tests passed",
+                f"{project_test_count} tests passed",
                 "Ruff format/check：通过",
                 "Pyright：0 errors",
                 "普通 wheel 安装：通过",
@@ -397,7 +523,7 @@ def _narration() -> str:
         "安全方面，文件只能位于工作区。敏感目录、符号链接越界、"
         "动态 PowerShell、重定向和命令拼接会被拒绝。"
         "子进程会剥离常见凭据环境变量，会话记录也会脱敏。这里是应用层防护，不等同于操作系统沙箱。"
-        "项目通过一百二十五项测试、Ruff 和 Pyright，"
+        "项目通过全部自动化测试、Ruff 和 Pyright，"
         "并使用普通 wheel 在中文路径下完成安装验收。"
         "完整设计、代码和增量提交历史都在公开仓库。谢谢老师观看。"
     )
@@ -424,11 +550,48 @@ def _probe_duration(path: Path) -> float:
     return float(completed.stdout.strip())
 
 
+def _verify_project(repository: Path) -> int:
+    completed = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(repository / "scripts" / "verify.ps1"),
+        ],
+        cwd=repository,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+        check=False,
+    )
+    combined = "\n".join(part for part in (completed.stdout, completed.stderr) if part)
+    match = re.search(r"\b(\d+) passed\b", combined)
+    required_markers = (
+        "All checks passed!",
+        "0 errors, 0 warnings, 0 informations",
+        "README.txt: PASS",
+        "Wheel smoke: PASS",
+    )
+    if (
+        completed.returncode != 0
+        or match is None
+        or not all(marker in combined for marker in required_markers)
+    ):
+        raise ValueError("full project verification failed before video rendering")
+    return int(match.group(1))
+
+
 def render_video(repository: Path, session_id: str, output: Path) -> None:
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         raise RuntimeError("ffmpeg and ffprobe are required")
-    _, verification_output = _load_evidence(repository, session_id)
-    slides = _slides(session_id, verification_output)
+    tools, verification_output = _load_evidence(repository, session_id)
+    project_test_count = _verify_project(repository)
+    mutation_tool = str(tools[2]["name"])
+    slides = _slides(session_id, verification_output, mutation_tool, project_test_count)
     temporary_root = repository / "tmp"
     temporary_root.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="video-render-", dir=temporary_root))

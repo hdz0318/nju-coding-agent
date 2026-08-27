@@ -24,4 +24,8 @@ Copy-Item -LiteralPath (Join-Path $source 'calculator.py') -Destination $demoWor
 Copy-Item -LiteralPath (Join-Path $source 'test_calculator.py') -Destination $demoWorkspace
 
 Write-Output "Demo workspace: $demoWorkspace"
-Write-Output 'Task: 修复 add 函数，补充 0 和负数测试，运行全部测试，并总结修改。'
+Write-Output (
+    'Task: 先查看工作区并阅读 calculator.py。只修改 calculator.py，修复 add 函数，' +
+    '使现有测试通过，并禁止修改测试文件。使用 python -m unittest -v ' +
+    'test_calculator.py 运行测试，并且只能根据真实成功输出总结。'
+)

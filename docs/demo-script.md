@@ -16,7 +16,7 @@
 
 ```powershell
 .\.venv\Scripts\coding-agent.exe run `
-  '先阅读 calculator.py 和 test_calculator.py。只修改 calculator.py，修复 add 函数，使现有测试通过；禁止修改测试文件。使用 python -m unittest -v 运行测试，并且只能根据真实成功输出总结。' `
+  '先查看工作区并阅读 calculator.py。只修改 calculator.py，修复 add 函数，使现有测试通过，并禁止修改测试文件。使用 python -m unittest -v test_calculator.py 运行测试，并且只能根据真实成功输出总结。' `
   --workspace .\tmp\demo-workspace `
   --approval-mode auto `
   --max-steps 12
@@ -40,11 +40,11 @@
 
 > Agent 把任务、历史和六个工具的 JSON Schema 发给模型。模型返回 tool call 后，我会校验参数并在指定 workspace 本地执行。每个结果通过原始 tool-call ID 回填，所以模型能看到文件内容、修改是否成功和测试输出，再决定下一步。写入代码后，必须出现成功的测试、构建、lint 或类型检查命令，循环才允许正常完成。
 
-如果模型创建测试后首次 pytest 失败，不要剪掉恢复过程；这是证明循环真实运行的好素材。只压缩纯等待时间。
+如果首次 unittest 失败，不要剪掉恢复过程；这是证明循环真实运行的好素材。只压缩纯等待时间。
 
 ### 80-105 秒：展示结果
 
-画面：显示 `calculator.py`、新增测试和 pytest 通过信息，可用 `git diff --no-index examples\buggy-calculator tmp\demo-workspace` 辅助展示。
+画面：显示 `calculator.py`、未变化的测试文件哈希和 unittest 通过信息，可用 `git diff --no-index examples\buggy-calculator tmp\demo-workspace` 辅助展示。
 
 解说：
 
@@ -65,6 +65,17 @@
 - 保留任务文本、至少一次文件读取、一次修改、一次测试和最终总结。
 - 倍速片段标注倍速，不用剪辑制造不存在的成功结果。
 - 最后运行 `python scripts/check_submission.py --readme README.txt --video <视频路径>`。
+
+仓库内的证据视频可用以下命令复现。先执行 `uv sync --extra dev --extra demo --no-editable`，并确保 Windows 已安装微软雅黑、Microsoft Huihui 中文语音，且 `ffmpeg`、`ffprobe` 在 PATH 中：
+
+```powershell
+uv run --no-sync python scripts/render_demo_video.py `
+  --repository . `
+  --session-id <32位真实会话ID> `
+  --output submission/何东泽-编程智能体演示.mp4
+```
+
+渲染器会校验会话模型、任务、assistant/tool 配对、精确工具参数、受保护测试哈希和最终源码，并独立重跑 unittest；任一证据不一致都会拒绝生成视频。
 
 ## 面试速答
 

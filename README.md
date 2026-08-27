@@ -147,7 +147,7 @@ HTTP 429、5xx、连接错误和超时采用有限指数退避；鉴权等永久
 .\scripts\verify.ps1
 ```
 
-该脚本执行普通 wheel 安装、完整 pytest、Ruff 格式与 lint、Pyright，并运行提交文本检查。默认测试不访问模型 API；`tests/test_e2e_offline.py` 使用脚本化 provider，但文件和命令工具都是真实执行的。视频提交检查另需系统 PATH 中存在 `ffprobe`，它会验证 MP4 容器、视频流、时长不超过 120 秒且大小不超过十进制 200 MB。
+该脚本执行完整 pytest、Ruff 格式与 lint、Pyright 和提交文本检查；随后构建明确的 wheel，安装到全新临时虚拟环境，并从源码目录外验证隔离导入路径及 `coding-agent --help`。默认测试不访问模型 API；`tests/test_e2e_offline.py` 使用脚本化 provider，但文件和命令工具都是真实执行的。视频提交检查另需系统 PATH 中存在 `ffprobe` 和 `ffmpeg`，它会验证 MP4 容器、可解码视频帧、时长不超过 120 秒且大小不超过十进制 200 MB。
 
 ## 目录结构
 
@@ -175,6 +175,8 @@ scripts/         验收、提交校验与演示准备脚本
 ```
 
 然后按照 [两分钟演示脚本](docs/demo-script.md) 运行 Agent。临时项目位于 `tmp/demo-workspace`，不会进入 Git。
+
+视频渲染属于可选的 Windows 演示工具，不是 Agent 运行时依赖。执行 `uv sync --extra dev --extra demo --no-editable` 安装 Pillow，并确保系统具备微软雅黑、Microsoft Huihui 中文语音以及 PATH 中的 `ffmpeg`/`ffprobe`；完整渲染命令和证据校验条件见演示脚本。
 
 ## 已知限制
 

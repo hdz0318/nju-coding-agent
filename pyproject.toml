@@ -22,6 +22,9 @@ dev = [
   "pytest-cov>=6,<8",
   "ruff>=0.9,<1",
 ]
+demo = [
+  "pillow>=12.2,<13",
+]
 
 [project.scripts]
 coding-agent = "coding_agent.cli:entrypoint"

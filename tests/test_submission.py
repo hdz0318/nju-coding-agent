@@ -82,6 +82,8 @@ def make_test_video(path: Path, duration_seconds: float) -> None:
             "libx264",
             "-pix_fmt",
             "yuv420p",
+            "-movflags",
+            "+faststart",
             "-y",
             str(path),
         ],
@@ -104,6 +106,21 @@ def test_video_rejects_invalid_file_renamed_mp4(tmp_path: Path) -> None:
     video.write_bytes(b"not a video")
 
     with pytest.raises(SubmissionValidationError, match="有效 MP4"):
+        validate_video(video)
+
+
+def test_video_rejects_container_with_undecodable_video_payload(
+    tmp_path: Path,
+) -> None:
+    video = tmp_path / "corrupt.mp4"
+    make_test_video(video, 1)
+    payload = bytearray(video.read_bytes())
+    marker = payload.find(b"mdat")
+    assert marker >= 0
+    payload[marker + 4 :] = b"\x00" * (len(payload) - marker - 4)
+    video.write_bytes(payload)
+
+    with pytest.raises(SubmissionValidationError, match=r"解码|视频帧"):
         validate_video(video)
 
 
