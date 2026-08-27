@@ -1,5 +1,191 @@
 # Coding Agent
 
-一个不依赖 Agent 框架、核心循环完全自行实现的命令行编程智能体。
+一个不依赖 Agent 框架、核心循环完全自行实现的命令行编程智能体。它把任务和本地工具定义发送给 OpenAI 兼容模型，根据模型返回的 tool calls 读取或修改工作区、执行命令，再把结果送回模型，直到任务完成或安全终止。
 
-项目正在按测试驱动方式增量实现。完整的安装、使用、架构与安全说明会随对应功能同步更新。
+公开仓库：<https://github.com/hdz0318/nju-coding-agent>
+
+## 特色
+
+- 自研 Agent 循环：模型请求、tool-call 解析、工具调度和停止条件均在本地实现。
+- 六个本地工具：目录浏览、文件读取、文本搜索、文件写入、精确替换、命令执行。
+- 上下文压缩：把 assistant/tool 消息视为原子组，压缩后不会留下孤立的工具结果。
+- 安全策略：文件路径限制在 workspace 内；命令分为 safe、confirm、blocked 三档。
+- 可恢复轨迹：执行事件写入忽略入库的 JSONL，支持 `sessions` 查看和 `resume` 恢复。
+- 可测试：默认测试完全离线，脚本化模型会真实完成一次“读代码、改代码、跑测试”的任务。
+- Windows 友好：显式使用 UTF-8，已验证中文工作区路径。
+
+## 快速开始
+
+要求 Python 3.11 或更高版本。下面以 Windows PowerShell 和 [uv](https://docs.astral.sh/uv/) 为例：
+
+```powershell
+git clone https://github.com/hdz0318/nju-coding-agent.git
+Set-Location nju-coding-agent
+uv venv --python 3.11
+uv pip install .
+```
+
+配置兼容服务。不要把真实密钥写进命令历史、源码或 README；下面只展示环境变量名：
+
+```powershell
+$env:CODING_AGENT_API_KEY = Read-Host 'API key'
+$env:CODING_AGENT_BASE_URL = 'https://api.openai.com/v1'
+$env:CODING_AGENT_MODEL = 'gpt-4.1-mini'
+```
+
+运行一个任务：
+
+```powershell
+.\.venv\Scripts\coding-agent.exe run `
+  '阅读当前项目，修复失败测试，并说明修改与验证结果' `
+  --workspace .
+```
+
+也可以安装后直接使用：
+
+```text
+coding-agent run "<task>" [options]
+coding-agent chat [options]
+coding-agent sessions --workspace <path>
+coding-agent resume <session-id> [options]
+```
+
+查看所有参数：
+
+```powershell
+coding-agent --help
+coding-agent run --help
+```
+
+## 配置
+
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `CODING_AGENT_API_KEY` | 无，必填 | OpenAI 兼容服务的 API key |
+| `CODING_AGENT_BASE_URL` | `https://api.openai.com/v1` | API 基础地址 |
+| `CODING_AGENT_MODEL` | `gpt-4.1-mini` | 模型名称；可由兼容服务自定义 |
+
+常用命令行参数：
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--workspace` | 当前目录 | Agent 唯一允许操作的工作区 |
+| `--max-steps` | `30` | 最大模型轮数 |
+| `--context-budget` | `120000` | 近似字符预算 |
+| `--command-timeout` | `120` | 单条命令最长秒数 |
+| `--approval-mode` | `ask` | `ask` 询问风险操作；`auto` 自动批准 confirm 操作 |
+
+`auto` 只跳过 confirm 类操作的询问，blocked 命令始终拒绝。
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    U[用户任务] --> C[Conversation]
+    C --> P[OpenAI-compatible HTTP]
+    P --> R{响应类型}
+    R -->|tool calls| T[本地 ToolRegistry]
+    T --> S[路径与命令安全策略]
+    S --> X[执行工具]
+    X --> C
+    R -->|final text| F[完成]
+    C -->|超预算| K[原子组压缩]
+    K --> P
+```
+
+Agent 每轮执行以下步骤：
+
+1. 将 system prompt、用户任务、对话历史和工具 JSON Schema 发给模型。
+2. 严格解析普通文本或一个/多个函数工具调用。
+3. 在本机执行工具，把统一的 `{ok, output, error, metadata}` 结果写回对应 `tool_call_id`。
+4. 对历史做预算检查和确定性压缩。
+5. 模型返回无工具调用的文本时完成；否则继续下一轮。
+
+## 工具
+
+| 工具 | 说明 |
+| --- | --- |
+| `list_files` | 按深度列出工作区目录，忽略 Git、虚拟环境和会话目录 |
+| `read_file` | 按行读取 UTF-8 文本并附带行号 |
+| `search_text` | 优先使用 ripgrep，缺失时回退到 Python 搜索 |
+| `write_file` | 创建文件；覆盖现有文件时按策略确认 |
+| `replace_in_file` | 仅在匹配数等于预期值时进行精确替换 |
+| `run_command` | 在工作区内执行限时 PowerShell 命令并截断超长输出 |
+
+## 终止条件
+
+- 模型返回 final text：正常完成，退出码 `0`。
+- 达到最大轮数：退出码 `3`。
+- 连续三次请求相同工具和参数：触发重复调用熔断，退出码 `3`。
+- 模型接口错误：退出码 `4`。
+- 用户按 Ctrl+C：退出码 `130`。
+
+HTTP 429、5xx、连接错误和超时采用有限指数退避；鉴权等永久性 4xx 错误不会重试。异常文本不会包含 Authorization 头。
+
+## 上下文管理
+
+工具输出进入历史前会受长度限制。超过预算时，系统保留 system prompt、原始任务和最新交互，把较旧的完整 assistant/tool 组替换为包含工具名、成功状态和相关路径的摘要。实现使用字符数而非供应商特定 tokenizer，因此逻辑可预测、与模型解耦，但字符预算不是精确 token 数。
+
+## 安全边界
+
+- 模型只能给出相对路径；解析后的目标必须仍位于 workspace 内。
+- 符号链接或目录联接指向工作区外时会被拒绝。
+- 递归删除、磁盘格式化、提权、编码命令执行和 Git 历史重写属于 blocked。
+- 删除、联网下载、安装依赖及 Git 写操作属于 confirm。
+- 命令有超时和输出上限，执行目录固定为 workspace。
+- API key 仅从环境读取；`.env`、`.coding-agent/` 和虚拟环境均忽略入库。
+
+这是应用层风险降低措施，不是操作系统沙箱。PowerShell 是完整编程语言，自动执行不可信模型输出仍有风险；处理重要项目时应使用版本控制、隔离账户或容器，并保持默认 `ask` 模式。
+
+## 开发与测试
+
+当前仓库位于中文路径时，Python 3.11 的 editable `.pth` 可能被系统 GBK 错误解码。开发环境因此使用普通 wheel 安装，并由 pytest 的 `pythonpath=src` 读取最新源码：
+
+```powershell
+uv sync --extra dev --python 3.11 --no-editable `
+  --reinstall-package nju-coding-agent
+uv run --no-sync python -m pytest -q
+uv run --no-sync ruff format --check src tests scripts
+uv run --no-sync ruff check src tests scripts
+uv run --no-sync pyright src
+```
+
+默认测试不访问模型 API。`tests/test_e2e_offline.py` 使用脚本化 provider，但文件和命令工具都是真实执行的。
+
+## 目录结构
+
+```text
+src/coding_agent/
+  agent.py       Agent 主循环与终止策略
+  provider.py    OpenAI 兼容 HTTP 与响应解析
+  context.py     消息原子组与压缩
+  security.py    路径约束
+  session.py     JSONL 轨迹与恢复
+  cli.py         命令行装配与展示
+  tools/         文件、搜索和命令工具
+tests/           单元、集成和离线端到端测试
+examples/        演示用项目
+docs/            设计、实施计划和视频脚本
+scripts/         提交校验与演示准备脚本
+```
+
+## 演示
+
+运行以下命令会重新生成一个未修复的临时计算器项目：
+
+```powershell
+.\scripts\prepare_demo.ps1
+```
+
+然后按照 [两分钟演示脚本](docs/demo-script.md) 运行 Agent。临时项目位于 `tmp/demo-workspace`，不会进入 Git。
+
+## 已知限制
+
+- 目前只实现非流式 Chat Completions 风格协议；不同“OpenAI 兼容”网关仍可能有字段差异。
+- 命令策略基于明确规则，不可能静态理解所有 PowerShell 间接副作用。
+- 上下文压缩是确定性的，不调用模型生成语义摘要。
+- 会话恢复重建消息历史，但不会恢复已终止会话的进程状态。
+
+## 许可证
+
+[MIT](LICENSE)
