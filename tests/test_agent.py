@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,7 @@ from coding_agent.agent import Agent
 from coding_agent.models import (
     AssistantTurn,
     Message,
+    Role,
     TerminationReason,
     ToolCall,
     ToolResult,
@@ -122,12 +124,12 @@ def test_unknown_tool_error_is_returned_to_model(tmp_path: Path) -> None:
         ]
     )
 
-    result = make_agent(tmp_path, provider).run("Try a tool")
+    result = make_agent(tmp_path, provider, max_steps=4).run("Try a tool")
 
     tool_message = provider.observed_messages[1][-1]
-    assert result.reason is TerminationReason.COMPLETED
+    assert result.reason is TerminationReason.MAX_STEPS
     assert "unknown tool" in (tool_message.content or "")
-    assert result.final_text == "recovered with evidence"
+    assert result.final_text != "recovered with evidence"
 
 
 def test_agent_does_not_complete_immediately_after_failed_tool_result(
@@ -163,7 +165,11 @@ def test_successful_non_command_does_not_clear_failed_command_verification(
             "required": ["command"],
             "additionalProperties": False,
         },
-        lambda _arguments, _context: ToolResult(False, error="tests failed"),
+        lambda _arguments, _context: ToolResult(
+            False,
+            error="tests failed",
+            metadata={"verification_candidate": "test"},
+        ),
     )
     provider = ScriptedProvider(
         [
@@ -189,6 +195,216 @@ def test_successful_non_command_does_not_clear_failed_command_verification(
         "successful run_command" in (message.content or "")
         for message in provider.observed_messages[-1]
     )
+
+
+def test_help_command_cannot_clear_write_verification_debt(tmp_path: Path) -> None:
+    write_tool = Tool(
+        "write_file",
+        "write",
+        {"type": "object", "properties": {}, "additionalProperties": True},
+        lambda _arguments, _context: ToolResult(True),
+    )
+    command_tool = Tool(
+        "run_command",
+        "run",
+        {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+        lambda _arguments, _context: ToolResult(True, output="pytest usage"),
+    )
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(None, (ToolCall("1", "write_file", {}),)),
+            AssistantTurn(
+                None,
+                (
+                    ToolCall(
+                        "2",
+                        "run_command",
+                        {"command": "python -m pytest --help"},
+                    ),
+                ),
+            ),
+            AssistantTurn("done", ()),
+            AssistantTurn("still done", ()),
+        ]
+    )
+
+    result = make_agent(
+        tmp_path,
+        provider,
+        max_steps=4,
+        registry=ToolRegistry([write_tool, command_tool]),
+    ).run("write and verify")
+
+    assert result.reason is TerminationReason.MAX_STEPS
+
+
+def test_confirm_command_after_verification_creates_new_debt(tmp_path: Path) -> None:
+    results = iter(
+        (
+            ToolResult(
+                True,
+                output="Ran 1 test in 0.001s\nOK",
+                metadata={"verification_kind": "test"},
+            ),
+            ToolResult(
+                True,
+                metadata={"workspace_mutation_possible": True},
+            ),
+        )
+    )
+    command_tool = Tool(
+        "run_command",
+        "run",
+        {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+        lambda _arguments, _context: next(results),
+    )
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(
+                None,
+                (ToolCall("1", "run_command", {"command": "python -m unittest"}),),
+            ),
+            AssistantTurn(
+                None,
+                (ToolCall("2", "run_command", {"command": "Set-Content a.py x"}),),
+            ),
+            AssistantTurn("done", ()),
+            AssistantTurn("still done", ()),
+        ]
+    )
+
+    result = make_agent(
+        tmp_path,
+        provider,
+        max_steps=4,
+        registry=ToolRegistry([command_tool]),
+    ).run("verify then edit")
+
+    assert result.reason is TerminationReason.MAX_STEPS
+
+
+def test_unrelated_success_does_not_clear_failed_write(tmp_path: Path) -> None:
+    failed_write = Tool(
+        "write_file",
+        "write",
+        {"type": "object", "properties": {}, "additionalProperties": True},
+        lambda _arguments, _context: ToolResult(False, error="write failed"),
+    )
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(None, (ToolCall("1", "write_file", {}),)),
+            AssistantTurn(None, (ToolCall("2", "echo", {"text": "read"}),)),
+            AssistantTurn("done", ()),
+            AssistantTurn("still done", ()),
+        ]
+    )
+
+    result = make_agent(
+        tmp_path,
+        provider,
+        max_steps=4,
+        registry=ToolRegistry([failed_write, echo_tool()]),
+    ).run("write")
+
+    assert result.reason is TerminationReason.MAX_STEPS
+
+
+def test_resume_replays_unverified_write_debt(tmp_path: Path) -> None:
+    messages = [
+        Message(Role.SYSTEM, "rules"),
+        Message(Role.USER, "task"),
+        Message(
+            Role.ASSISTANT,
+            None,
+            tool_calls=(ToolCall("write", "write_file", {"path": "a.py"}),),
+        ),
+        Message(
+            Role.TOOL,
+            json.dumps({"ok": True, "output": "", "error": None, "metadata": {}}),
+            tool_call_id="write",
+            name="write_file",
+        ),
+    ]
+    provider = ScriptedProvider(
+        [AssistantTurn("done", ()), AssistantTurn("still done", ())]
+    )
+
+    result = make_agent(tmp_path, provider, max_steps=2).resume(messages)
+
+    assert result.reason is TerminationReason.MAX_STEPS
+
+
+def test_started_event_records_model_identity(tmp_path: Path) -> None:
+    provider = ScriptedProvider([AssistantTurn("done", ())])
+    agent = Agent(
+        provider=provider,
+        registry=ToolRegistry([echo_tool()]),
+        tool_context=ToolContext(tmp_path, "auto", lambda _reason: True, 30),
+        session=(session := SessionStore(tmp_path).create()),
+        model_name="qwen3:8b",
+        max_steps=1,
+        context_char_budget=10_000,
+    )
+
+    agent.run("task")
+
+    started = session.load_events().events[0]
+    assert started["payload"]["model"] == "qwen3:8b"
+
+
+def test_successful_structured_build_can_clear_write_debt(tmp_path: Path) -> None:
+    write_tool = Tool(
+        "write_file",
+        "write",
+        {"type": "object", "properties": {}, "additionalProperties": True},
+        lambda _arguments, _context: ToolResult(True),
+    )
+    build_tool = Tool(
+        "run_command",
+        "run",
+        {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+        lambda _arguments, _context: ToolResult(
+            True,
+            output="wheel built",
+            metadata={
+                "verification_kind": "build",
+                "workspace_mutation_possible": False,
+            },
+        ),
+    )
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(None, (ToolCall("1", "write_file", {}),)),
+            AssistantTurn(
+                None,
+                (ToolCall("2", "run_command", {"command": "uv build"}),),
+            ),
+            AssistantTurn("done", ()),
+        ]
+    )
+
+    result = make_agent(
+        tmp_path,
+        provider,
+        registry=ToolRegistry([write_tool, build_tool]),
+    ).run("write and build")
+
+    assert result.reason is TerminationReason.COMPLETED
 
 
 def test_three_identical_calls_trigger_repetition_guard(tmp_path: Path) -> None:

@@ -77,7 +77,7 @@ def main(
     output = console or Console()
     workspace = Path(str(arguments.workspace)).expanduser().resolve()
     if not workspace.is_dir():
-        output.print(f"[red]Workspace does not exist:[/red] {workspace}")
+        _print_dynamic(output, f"Workspace does not exist: {workspace}", style="red")
         return 2
     if arguments.command == "sessions":
         return _list_sessions(workspace, output)
@@ -95,7 +95,7 @@ def main(
             approval_mode=arguments.approval_mode,
         )
     except ConfigError as error:
-        output.print(f"[red]Configuration error:[/red] {error}")
+        _print_dynamic(output, f"Configuration error: {error}", style="red")
         return 2
 
     factory = provider_factory or _make_provider
@@ -112,7 +112,7 @@ def main(
         try:
             session = store.open(str(arguments.session_id))
         except (ValueError, FileNotFoundError) as error:
-            output.print(f"[red]Cannot resume session:[/red] {error}")
+            _print_dynamic(output, f"Cannot resume session: {error}", style="red")
             return 2
         if not session.is_resumable():
             output.print("[red]Cannot resume session:[/red] session is not resumable")
@@ -124,7 +124,7 @@ def main(
             agent = _make_agent(config, provider, session, output, input_fn)
             result = agent.resume(messages)
         except (ContextInvariantError, ValueError) as error:
-            output.print(f"[red]Cannot resume session:[/red] {error}")
+            _print_dynamic(output, f"Cannot resume session: {error}", style="red")
             return 2
         return _render_result(result, output)
     output.print("[red]Unknown command.[/red]")
@@ -156,13 +156,15 @@ def _make_agent(
 
     def display_event(event: str, payload: Mapping[str, object]) -> None:
         if event == "tool_call":
-            console.print(f"[cyan]tool[/cyan] {payload.get('name')}")
+            _print_dynamic(console, f"tool {payload.get('name')}", style="cyan")
         elif event == "tool_result":
             state = "ok" if payload.get("ok") is True else "error"
-            console.print(f"[dim]result {payload.get('name')}: {state}[/dim]")
+            _print_dynamic(
+                console, f"result {payload.get('name')}: {state}", style="dim"
+            )
         elif event == "compaction":
             removed = payload.get("removed_characters")
-            console.print(f"[dim]context compacted: -{removed} chars[/dim]")
+            _print_dynamic(console, f"context compacted: -{removed} chars", style="dim")
 
     return Agent(
         provider=provider,
@@ -177,6 +179,7 @@ def _make_agent(
         max_steps=config.max_steps,
         context_char_budget=config.context_char_budget,
         event_sink=display_event,
+        model_name=config.model,
     )
 
 
@@ -188,7 +191,7 @@ def _run_task(
     console: Console,
     input_fn: InputFunction,
 ) -> RunResult:
-    console.print(f"[bold]Session[/bold] {session.session_id}")
+    _print_dynamic(console, f"Session {session.session_id}", style="bold")
     return _make_agent(config, provider, session, console, input_fn).run(task)
 
 
@@ -237,7 +240,7 @@ def _render_result(result: RunResult, console: Console) -> int:
         console.print("\n[bold green]Completed[/bold green]")
         console.print(_safe_for_console(result.final_text, console), markup=False)
         return 0
-    console.print(f"\n[bold yellow]{result.reason.value}[/bold yellow]")
+    _print_dynamic(console, f"\n{result.reason.value}", style="bold yellow")
     console.print(_safe_for_console(result.final_text, console), markup=False)
     if result.reason in {
         TerminationReason.MAX_STEPS,
@@ -258,6 +261,10 @@ def _safe_for_console(text: str, console: Console) -> str:
     except (LookupError, UnicodeEncodeError):
         return text.encode(encoding, errors="replace").decode(encoding)
     return text
+
+
+def _print_dynamic(console: Console, text: str, *, style: str | None = None) -> None:
+    console.print(_safe_for_console(text, console), markup=False, style=style)
 
 
 def entrypoint() -> None:

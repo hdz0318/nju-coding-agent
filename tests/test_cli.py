@@ -89,6 +89,53 @@ def test_completed_run_replaces_characters_unsupported_by_output_encoding(
     assert "修复完成" in raw.getvalue().decode("gbk")
 
 
+def test_tool_event_escapes_rich_markup_in_dynamic_name(tmp_path: Path) -> None:
+    console, stream = output_console()
+    provider = FakeProvider([AssistantTurn(None, (ToolCall("1", "[/oops]", {}),))])
+
+    code = main(
+        ["run", "work", "--workspace", str(tmp_path), "--max-steps", "1"],
+        environ={"CODING_AGENT_API_KEY": "secret"},
+        provider_factory=lambda _config: provider,
+        console=console,
+    )
+
+    assert code == 3
+    assert "[/oops]" in stream.getvalue()
+
+
+def test_tool_event_replaces_unencodable_dynamic_name(tmp_path: Path) -> None:
+    raw = io.BytesIO()
+    text_stream = io.TextIOWrapper(raw, encoding="gbk")
+    console = Console(file=text_stream, color_system=None, force_terminal=False)
+    provider = FakeProvider([AssistantTurn(None, (ToolCall("1", "✅", {}),))])
+
+    code = main(
+        ["run", "work", "--workspace", str(tmp_path), "--max-steps", "1"],
+        environ={"CODING_AGENT_API_KEY": "secret"},
+        provider_factory=lambda _config: provider,
+        console=console,
+    )
+    text_stream.flush()
+
+    assert code == 3
+    assert "tool" in raw.getvalue().decode("gbk")
+
+
+def test_workspace_error_does_not_parse_path_as_markup(tmp_path: Path) -> None:
+    workspace = tmp_path / "[bold]"
+    console, stream = output_console()
+
+    code = main(
+        ["run", "work", "--workspace", str(workspace)],
+        environ={},
+        console=console,
+    )
+
+    assert code == 2
+    assert "[bold]" in stream.getvalue()
+
+
 def test_step_limit_exits_three(tmp_path: Path) -> None:
     console, _stream = output_console()
     provider = FakeProvider(

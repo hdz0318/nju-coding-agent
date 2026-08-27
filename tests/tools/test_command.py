@@ -197,3 +197,65 @@ def test_command_subprocess_cannot_read_api_key_environment(
     assert result.ok
     assert "must-not-leak" not in result.output
     assert result.output == ""
+
+
+def test_successful_unittest_records_structured_verification(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "test_sample.py").write_text(
+        "import unittest\n\n"
+        "class SampleTest(unittest.TestCase):\n"
+        "    def test_ok(self):\n"
+        "        self.assertTrue(True)\n",
+        encoding="utf-8",
+    )
+    registry = ToolRegistry([make_command_tool()])
+
+    result = registry.execute(
+        ToolCall(
+            "1",
+            "run_command",
+            {"command": "python -m unittest -v test_sample.py"},
+        ),
+        make_context(tmp_path),
+    )
+
+    assert result.ok
+    assert result.metadata["verification_kind"] == "test"
+    assert result.metadata["workspace_mutation_possible"] is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python -m pytest --help",
+        "python -m unittest -h",
+        "Write-Output pytest",
+    ],
+)
+def test_non_executing_or_keyword_commands_are_not_verification(
+    command: str, tmp_path: Path
+) -> None:
+    registry = ToolRegistry([make_command_tool()])
+
+    result = registry.execute(
+        ToolCall("1", "run_command", {"command": command}),
+        make_context(tmp_path),
+    )
+
+    assert result.ok
+    assert result.metadata.get("verification_kind") is None
+
+
+def test_confirmed_unknown_command_records_possible_workspace_mutation(
+    tmp_path: Path,
+) -> None:
+    registry = ToolRegistry([make_command_tool()])
+
+    result = registry.execute(
+        ToolCall("1", "run_command", {"command": "Set-Content source.py changed"}),
+        make_context(tmp_path),
+    )
+
+    assert result.ok
+    assert result.metadata["workspace_mutation_possible"] is True

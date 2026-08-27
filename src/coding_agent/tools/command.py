@@ -23,6 +23,13 @@ class CommandRisk(StrEnum):
     BLOCKED = "blocked"
 
 
+class VerificationKind(StrEnum):
+    TEST = "test"
+    LINT = "lint"
+    TYPE_CHECK = "type_check"
+    BUILD = "build"
+
+
 _BLOCKED_PATTERNS = (
     r"\b(?:invoke-expression|iex)\b",
     r"-(?:encodedcommand|enc)\b",
@@ -52,6 +59,48 @@ _SAFE_PATTERNS = (
     r"^uv\s+run\b[^\r\n]*\b(?:pytest|ruff|pyright)\b",
 )
 
+_NON_EXECUTING_VERIFICATION_OPTION = re.compile(
+    r"(?:^|\s)(?:--help|-h|/\?|--version|--collect-only|--co|"
+    r"--list-tests|--dry-run)(?:\s|$)",
+    re.IGNORECASE,
+)
+_VERIFICATION_PATTERNS: tuple[tuple[VerificationKind, str], ...] = (
+    (
+        VerificationKind.TEST,
+        r"^(?:(?:python|py)(?:\.exe)?\s+-m\s+)?pytest(?:\.exe)?(?:\s|$)",
+    ),
+    (
+        VerificationKind.TEST,
+        r"^(?:python|py)(?:\.exe)?\s+-m\s+unittest(?:\s|$)",
+    ),
+    (VerificationKind.TEST, r"^(?:npm|pnpm)\s+test(?:\s|$)"),
+    (VerificationKind.TEST, r"^yarn\s+test(?:\s|$)"),
+    (VerificationKind.TEST, r"^cargo\s+test(?:\s|$)"),
+    (VerificationKind.TEST, r"^go\s+test(?:\s|$)"),
+    (VerificationKind.TEST, r"^dotnet\s+test(?:\s|$)"),
+    (VerificationKind.TEST, r"^(?:mvn|gradle)\s+test(?:\s|$)"),
+    (
+        VerificationKind.LINT,
+        r"^(?:(?:python|py)(?:\.exe)?\s+-m\s+)?ruff(?:\.exe)?\s+check(?:\s|$)",
+    ),
+    (
+        VerificationKind.LINT,
+        r"^(?:(?:python|py)(?:\.exe)?\s+-m\s+)?ruff(?:\.exe)?\s+format\s+"
+        r"(?=[^\r\n]*--check(?:\s|$))",
+    ),
+    (
+        VerificationKind.TYPE_CHECK,
+        r"^(?:(?:python|py)(?:\.exe)?\s+-m\s+)?(?:pyright|mypy)(?:\.exe)?"
+        r"(?:\s|$)",
+    ),
+    (VerificationKind.BUILD, r"^(?:python|py)(?:\.exe)?\s+-m\s+build(?:\s|$)"),
+    (VerificationKind.BUILD, r"^uv\s+build(?:\s|$)"),
+    (VerificationKind.BUILD, r"^(?:npm|pnpm)\s+run\s+build(?:\s|$)"),
+    (VerificationKind.BUILD, r"^yarn\s+build(?:\s|$)"),
+    (VerificationKind.BUILD, r"^(?:cargo|dotnet|gradle)\s+build(?:\s|$)"),
+    (VerificationKind.BUILD, r"^mvn(?:\s+[^\s]+)*\s+package(?:\s|$)"),
+)
+
 
 def classify_command(command: str, workspace: Path) -> CommandRisk:
     normalized = command.strip().lower()
@@ -72,6 +121,35 @@ def classify_command(command: str, workspace: Path) -> CommandRisk:
     if any(re.search(pattern, normalized) for pattern in _SAFE_PATTERNS):
         return CommandRisk.SAFE
     return CommandRisk.CONFIRM
+
+
+def verification_kind_for_command(command: str) -> VerificationKind | None:
+    normalized = command.strip().casefold()
+    if not normalized or _contains_dynamic_or_composed_syntax(command):
+        return None
+    if _NON_EXECUTING_VERIFICATION_OPTION.search(normalized):
+        return None
+    for kind, pattern in _VERIFICATION_PATTERNS:
+        if re.search(pattern, normalized):
+            return kind
+    return None
+
+
+def _has_verification_evidence(
+    command: str, kind: VerificationKind, output: str
+) -> bool:
+    normalized = command.casefold()
+    if kind is not VerificationKind.TEST:
+        return True
+    if "unittest" in normalized:
+        match = re.search(r"\bRan\s+(\d+)\s+tests?\b", output, re.IGNORECASE)
+        return bool(
+            match and int(match.group(1)) > 0 and re.search(r"^OK$", output, re.M)
+        )
+    if "pytest" in normalized:
+        matches = re.findall(r"\b(\d+)\s+passed\b", output, re.IGNORECASE)
+        return bool(matches and max(int(value) for value in matches) > 0)
+    return bool(output.strip())
 
 
 def _contains_dynamic_or_composed_syntax(command: str) -> bool:
@@ -132,6 +210,7 @@ def _run_command(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
     )
     timeout = min(requested_timeout, context.command_timeout)
     risk = classify_command(command, context.workspace)
+    verification_candidate = verification_kind_for_command(command)
     if risk is CommandRisk.BLOCKED:
         return ToolResult(
             False, error="blocked command: command violates safety policy"
@@ -171,11 +250,25 @@ def _run_command(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
             metadata={
                 "timed_out": True,
                 "duration_seconds": round(time.perf_counter() - started, 3),
+                "risk": risk.value,
+                "verification_candidate": (
+                    verification_candidate.value if verification_candidate else None
+                ),
+                "verification_kind": None,
+                "workspace_mutation_possible": risk is CommandRisk.CONFIRM,
             },
         )
     output = _combine_output(completed.stdout, completed.stderr)
+    succeeded = completed.returncode == 0
+    verification_kind = (
+        verification_candidate
+        if succeeded
+        and verification_candidate is not None
+        and _has_verification_evidence(command, verification_candidate, output)
+        else None
+    )
     return ToolResult(
-        completed.returncode == 0,
+        succeeded,
         output=_clip_output(output),
         error=None
         if completed.returncode == 0
@@ -185,6 +278,13 @@ def _run_command(arguments: dict[str, Any], context: ToolContext) -> ToolResult:
             "timed_out": False,
             "duration_seconds": round(time.perf_counter() - started, 3),
             "risk": risk.value,
+            "verification_candidate": (
+                verification_candidate.value if verification_candidate else None
+            ),
+            "verification_kind": verification_kind.value if verification_kind else None,
+            "workspace_mutation_possible": (
+                risk is CommandRisk.CONFIRM and verification_kind is None
+            ),
         },
     )
 

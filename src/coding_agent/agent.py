@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, cast
 
 from coding_agent.context import ContextInvariantError, Conversation
 from coding_agent.models import (
@@ -43,6 +45,7 @@ class Agent:
         max_steps: int,
         context_char_budget: int,
         event_sink: EventSink | None = None,
+        model_name: str = "unknown",
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -51,6 +54,7 @@ class Agent:
         self._max_steps = max_steps
         self._context_char_budget = context_char_budget
         self._event_sink: EventSink = event_sink or _discard_event
+        self._model_name = model_name
         self._last_fingerprint: str | None = None
         self._repeat_count = 0
 
@@ -62,6 +66,7 @@ class Agent:
                 "task": task,
                 "workspace": str(self._tool_context.workspace),
                 "max_steps": self._max_steps,
+                "model": self._model_name,
             },
         )
         for message in conversation.messages:
@@ -76,8 +81,7 @@ class Agent:
 
     def _execute(self, conversation: Conversation) -> RunResult:
         step = 0
-        unrecovered_failure = False
-        needs_successful_command = False
+        verification = _replay_execution_state(conversation.messages)
         try:
             for step in range(1, self._max_steps + 1):
                 self._emit("model_request", {"step": step})
@@ -111,8 +115,8 @@ class Agent:
                     {"step": step, "tool_calls": len(turn.tool_calls)},
                 )
                 if not turn.tool_calls:
-                    if unrecovered_failure or needs_successful_command:
-                        if needs_successful_command:
+                    if verification.failures or verification.needs_verification:
+                        if verification.needs_verification:
                             instruction = (
                                 "A code change or failed verification command still "
                                 "requires a successful run_command containing a test, "
@@ -150,19 +154,8 @@ class Agent:
                 repeated, outcomes = self._execute_tool_calls(
                     turn.tool_calls, conversation, step
                 )
-                for call, succeeded in outcomes:
-                    if call.name == "run_command":
-                        if succeeded and _is_verification_command(call):
-                            needs_successful_command = False
-                            unrecovered_failure = False
-                        elif not succeeded:
-                            needs_successful_command = True
-                            unrecovered_failure = True
-                    elif call.name in {"write_file", "replace_in_file"} and succeeded:
-                        needs_successful_command = True
-                        unrecovered_failure = False
-                    else:
-                        unrecovered_failure = not succeeded
+                for call, result in outcomes:
+                    verification.apply(call, result)
                 if repeated:
                     return self._terminate(
                         TerminationReason.REPEATED_CALL,
@@ -200,9 +193,9 @@ class Agent:
         calls: Sequence[ToolCall],
         conversation: Conversation,
         step: int,
-    ) -> tuple[bool, tuple[tuple[ToolCall, bool], ...]]:
+    ) -> tuple[bool, tuple[tuple[ToolCall, ToolResult], ...]]:
         repeated = False
-        outcomes: list[tuple[ToolCall, bool]] = []
+        outcomes: list[tuple[ToolCall, ToolResult]] = []
         for index, call in enumerate(calls):
             fingerprint = _fingerprint(call)
             if fingerprint == self._last_fingerprint:
@@ -224,7 +217,7 @@ class Agent:
                 result = self._registry.execute(call, self._tool_context)
 
             self._append_tool_result(call, result, conversation)
-            outcomes.append((call, result.ok))
+            outcomes.append((call, result))
             if repeated:
                 for remaining in calls[index + 1 :]:
                     skipped = ToolResult(
@@ -236,7 +229,7 @@ class Agent:
                         skipped,
                         conversation,
                     )
-                    outcomes.append((remaining, skipped.ok))
+                    outcomes.append((remaining, skipped))
                 break
         return repeated, tuple(outcomes)
 
@@ -290,24 +283,87 @@ def _fingerprint(call: ToolCall) -> str:
     return hashlib.sha256(f"{call.name}\0{canonical}".encode()).hexdigest()
 
 
-def _is_verification_command(call: ToolCall) -> bool:
-    command = call.arguments.get("command")
-    if not isinstance(command, str):
-        return False
-    normalized = command.casefold()
-    markers = (
-        "pytest",
-        "unittest",
-        "npm test",
-        "pnpm test",
-        "yarn test",
-        "cargo test",
-        "go test",
-        "dotnet test",
-        "mvn test",
-        "gradle test",
-        "ruff",
-        "pyright",
-        "mypy",
-    )
-    return any(marker in normalized for marker in markers)
+@dataclass(slots=True)
+class _ExecutionState:
+    needs_verification: bool = False
+    failures: set[str] = field(default_factory=lambda: set[str]())
+
+    def apply(self, call: ToolCall, result: ToolResult) -> None:
+        category = _operation_category(call.name)
+        metadata = result.metadata
+        verification_candidate = metadata.get("verification_candidate")
+        verification_kind = metadata.get("verification_kind")
+
+        if not result.ok:
+            self.failures.add(category)
+            if call.name == "run_command" and isinstance(verification_candidate, str):
+                self.needs_verification = True
+            return
+
+        self.failures.discard(category)
+        if call.name in {"write_file", "replace_in_file"}:
+            self.needs_verification = True
+            return
+        if call.name != "run_command":
+            return
+        if isinstance(verification_kind, str):
+            self.needs_verification = False
+            return
+        if metadata.get("workspace_mutation_possible") is not False:
+            self.needs_verification = True
+
+
+def _operation_category(name: str) -> str:
+    if name in {"write_file", "replace_in_file"}:
+        return "workspace_write"
+    if name in {"list_files", "read_file", "search_text"}:
+        return "workspace_inspection"
+    return name
+
+
+def _replay_execution_state(messages: Sequence[Message]) -> _ExecutionState:
+    state = _ExecutionState()
+    pending: dict[str, ToolCall] = {}
+    for message in messages:
+        if message.role is Role.ASSISTANT:
+            pending.update((call.id, call) for call in message.tool_calls)
+            continue
+        if message.role is not Role.TOOL:
+            continue
+        if not message.tool_call_id:
+            raise ValueError("stored tool message is missing tool_call_id")
+        call = pending.pop(message.tool_call_id, None)
+        if call is None:
+            raise ValueError(
+                f"stored tool result has no matching call: {message.tool_call_id}"
+            )
+        try:
+            value: object = json.loads(message.content or "")
+        except json.JSONDecodeError:
+            raise ValueError("stored tool result is not valid JSON") from None
+        if not isinstance(value, dict):
+            raise ValueError("stored tool result is incomplete")
+        data = cast(dict[str, object], value)
+        ok = data.get("ok")
+        if not isinstance(ok, bool):
+            raise ValueError("stored tool result is incomplete")
+        metadata_value = data.get("metadata", {})
+        if not isinstance(metadata_value, dict):
+            raise ValueError("stored tool result metadata must be an object")
+        metadata = cast(dict[str, Any], metadata_value)
+        output_value = data.get("output", "")
+        error_value = data.get("error")
+        state.apply(
+            call,
+            ToolResult(
+                ok,
+                output=str(output_value),
+                error=error_value if isinstance(error_value, str) else None,
+                metadata=metadata,
+            ),
+        )
+    if pending:
+        raise ValueError(
+            f"stored conversation has pending tool calls: {sorted(pending)}"
+        )
+    return state
