@@ -124,12 +124,12 @@ def test_unknown_tool_error_is_returned_to_model(tmp_path: Path) -> None:
         ]
     )
 
-    result = make_agent(tmp_path, provider, max_steps=4).run("Try a tool")
+    result = make_agent(tmp_path, provider).run("Try a tool")
 
     tool_message = provider.observed_messages[1][-1]
-    assert result.reason is TerminationReason.MAX_STEPS
+    assert result.reason is TerminationReason.COMPLETED
     assert "unknown tool" in (tool_message.content or "")
-    assert result.final_text != "recovered with evidence"
+    assert result.final_text == "recovered with evidence"
 
 
 def test_agent_does_not_complete_immediately_after_failed_tool_result(
@@ -342,6 +342,104 @@ def test_resume_replays_unverified_write_debt(tmp_path: Path) -> None:
     result = make_agent(tmp_path, provider, max_steps=2).resume(messages)
 
     assert result.reason is TerminationReason.MAX_STEPS
+
+
+def test_resume_replays_write_debt_before_small_budget_compaction(
+    tmp_path: Path,
+) -> None:
+    messages = [
+        Message(Role.SYSTEM, "rules"),
+        Message(Role.USER, "task"),
+        Message(
+            Role.ASSISTANT,
+            None,
+            tool_calls=(ToolCall("write", "write_file", {"path": "a.py"}),),
+        ),
+        Message(
+            Role.TOOL,
+            json.dumps({"ok": True, "output": "", "error": None, "metadata": {}}),
+            tool_call_id="write",
+            name="write_file",
+        ),
+        Message(
+            Role.ASSISTANT,
+            None,
+            tool_calls=(ToolCall("read", "read_file", {"path": "large.txt"}),),
+        ),
+        Message(
+            Role.TOOL,
+            json.dumps(
+                {"ok": True, "output": "x" * 1_000, "error": None, "metadata": {}}
+            ),
+            tool_call_id="read",
+            name="read_file",
+        ),
+    ]
+    provider = ScriptedProvider(
+        [AssistantTurn("done", ()), AssistantTurn("still done", ())]
+    )
+
+    result = make_agent(
+        tmp_path,
+        provider,
+        max_steps=2,
+        context_budget=200,
+    ).resume(messages)
+
+    assert result.reason is TerminationReason.MAX_STEPS
+
+
+def test_success_on_different_inspection_target_does_not_clear_failure(
+    tmp_path: Path,
+) -> None:
+    read_tool = Tool(
+        "read_file",
+        "read",
+        {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        lambda arguments, _context: ToolResult(
+            arguments["path"] == "other.py",
+            output="ok" if arguments["path"] == "other.py" else "",
+            error=None if arguments["path"] == "other.py" else "missing",
+        ),
+    )
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(None, (ToolCall("1", "read_file", {"path": "required.py"}),)),
+            AssistantTurn(None, (ToolCall("2", "read_file", {"path": "other.py"}),)),
+            AssistantTurn("done", ()),
+            AssistantTurn("still done", ()),
+        ]
+    )
+
+    result = make_agent(
+        tmp_path,
+        provider,
+        max_steps=4,
+        registry=ToolRegistry([read_tool]),
+    ).run("read required.py")
+
+    assert result.reason is TerminationReason.MAX_STEPS
+
+
+def test_successful_known_tool_recovers_unknown_tool_protocol_error(
+    tmp_path: Path,
+) -> None:
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(None, (ToolCall("1", "missing", {}),)),
+            AssistantTurn(None, (ToolCall("2", "echo", {"text": "recovered"}),)),
+            AssistantTurn("done", ()),
+        ]
+    )
+
+    result = make_agent(tmp_path, provider).run("recover")
+
+    assert result.reason is TerminationReason.COMPLETED
 
 
 def test_started_event_records_model_identity(tmp_path: Path) -> None:

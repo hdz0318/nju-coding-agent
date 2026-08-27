@@ -8,8 +8,10 @@ from coding_agent.models import ToolCall
 from coding_agent.tools.base import ToolContext, ToolRegistry
 from coding_agent.tools.command import (
     CommandRisk,
+    VerificationKind,
     classify_command,
     make_command_tool,
+    verification_kind_for_command,
 )
 
 
@@ -259,3 +261,24 @@ def test_confirmed_unknown_command_records_possible_workspace_mutation(
 
     assert result.ok
     assert result.metadata["workspace_mutation_possible"] is True
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        (
+            "uv run --no-sync python -m pytest -q",
+            VerificationKind.TEST,
+        ),
+        ("uv run ruff check .", VerificationKind.LINT),
+        ("uv run --locked pyright src", VerificationKind.TYPE_CHECK),
+    ],
+)
+def test_recognizes_verification_inside_safe_uv_run_wrapper(
+    command: str, expected: VerificationKind
+) -> None:
+    assert verification_kind_for_command(command) is expected
+
+
+def test_ruff_exit_zero_cannot_record_successful_lint_verification() -> None:
+    assert verification_kind_for_command("ruff check bad.py --exit-zero") is None

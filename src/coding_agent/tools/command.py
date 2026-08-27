@@ -61,7 +61,14 @@ _SAFE_PATTERNS = (
 
 _NON_EXECUTING_VERIFICATION_OPTION = re.compile(
     r"(?:^|\s)(?:--help|-h|/\?|--version|--collect-only|--co|"
-    r"--list-tests|--dry-run)(?:\s|$)",
+    r"--list-tests|--list|--dry-run|--exit-zero|--if-present|--no-run)"
+    r"(?:\s|$)",
+    re.IGNORECASE,
+)
+_UV_RUN_WRAPPER = re.compile(
+    r"^uv\s+run\s+"
+    r"(?:(?:--no-sync|--locked|--frozen|--offline|--no-project|--active|"
+    r"--exact|--quiet|-q)\s+)*(?P<command>.+)$",
     re.IGNORECASE,
 )
 _VERIFICATION_PATTERNS: tuple[tuple[VerificationKind, str], ...] = (
@@ -127,6 +134,9 @@ def verification_kind_for_command(command: str) -> VerificationKind | None:
     normalized = command.strip().casefold()
     if not normalized or _contains_dynamic_or_composed_syntax(command):
         return None
+    wrapper = _UV_RUN_WRAPPER.fullmatch(normalized)
+    if wrapper is not None:
+        normalized = wrapper.group("command").strip()
     if _NON_EXECUTING_VERIFICATION_OPTION.search(normalized):
         return None
     for kind, pattern in _VERIFICATION_PATTERNS:

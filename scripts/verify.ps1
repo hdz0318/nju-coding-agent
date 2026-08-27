@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 $repository = Split-Path -Parent $PSScriptRoot
+$auditRoot = $null
 Push-Location -LiteralPath $repository
 try {
     uv sync --extra dev --extra demo --python 3.11 --no-editable `
@@ -72,4 +73,24 @@ print(module.relative_to(prefix).as_posix())
 }
 finally {
     Pop-Location
+    if ($null -ne $auditRoot -and (Test-Path -LiteralPath $auditRoot)) {
+        $temporaryRoot = [IO.Path]::GetFullPath(
+            (Join-Path $repository 'tmp')
+        ).TrimEnd('\') + '\'
+        $resolvedAudit = (Resolve-Path -LiteralPath $auditRoot).Path
+        $auditLeaf = [IO.Path]::GetFileName($resolvedAudit)
+        if (
+            -not $resolvedAudit.StartsWith(
+                $temporaryRoot,
+                [StringComparison]::OrdinalIgnoreCase
+            ) -or
+            -not $auditLeaf.StartsWith(
+                'wheel-audit-',
+                [StringComparison]::Ordinal
+            )
+        ) {
+            throw "Refusing to remove unexpected wheel audit path: $resolvedAudit"
+        }
+        Remove-Item -LiteralPath $resolvedAudit -Recurse -Force
+    }
 }

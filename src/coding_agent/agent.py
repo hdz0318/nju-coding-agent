@@ -74,14 +74,20 @@ class Agent:
         return self._execute(conversation)
 
     def resume(self, messages: list[Message]) -> RunResult:
+        verification = _replay_execution_state(messages)
         conversation = Conversation.from_messages(messages, self._context_char_budget)
         self._session.append("resumed", {"message_count": len(messages)})
         conversation.compact()
-        return self._execute(conversation)
+        return self._execute(conversation, verification)
 
-    def _execute(self, conversation: Conversation) -> RunResult:
+    def _execute(
+        self,
+        conversation: Conversation,
+        verification: _ExecutionState | None = None,
+    ) -> RunResult:
         step = 0
-        verification = _replay_execution_state(conversation.messages)
+        if verification is None:
+            verification = _replay_execution_state(conversation.messages)
         try:
             for step in range(1, self._max_steps + 1):
                 self._emit("model_request", {"step": step})
@@ -289,36 +295,50 @@ class _ExecutionState:
     failures: set[str] = field(default_factory=lambda: set[str]())
 
     def apply(self, call: ToolCall, result: ToolResult) -> None:
-        category = _operation_category(call.name)
+        failure_key = _failure_key(call)
         metadata = result.metadata
         verification_candidate = metadata.get("verification_candidate")
         verification_kind = metadata.get("verification_kind")
 
         if not result.ok:
-            self.failures.add(category)
+            if (result.error or "").startswith("unknown tool"):
+                self.failures.add(f"unknown_tool:{call.name}")
+            else:
+                self.failures.add(failure_key)
             if call.name == "run_command" and isinstance(verification_candidate, str):
                 self.needs_verification = True
             return
 
-        self.failures.discard(category)
+        self.failures = {
+            key for key in self.failures if not key.startswith("unknown_tool:")
+        }
+        self.failures.discard(failure_key)
         if call.name in {"write_file", "replace_in_file"}:
             self.needs_verification = True
             return
         if call.name != "run_command":
             return
         if isinstance(verification_kind, str):
+            self.failures = {
+                key for key in self.failures if not key.startswith("run_command:")
+            }
             self.needs_verification = False
             return
         if metadata.get("workspace_mutation_possible") is not False:
             self.needs_verification = True
 
 
-def _operation_category(name: str) -> str:
-    if name in {"write_file", "replace_in_file"}:
-        return "workspace_write"
-    if name in {"list_files", "read_file", "search_text"}:
-        return "workspace_inspection"
-    return name
+def _failure_key(call: ToolCall) -> str:
+    if call.name in {"write_file", "replace_in_file"}:
+        path = call.arguments.get("path")
+        return f"workspace_write:{path}" if isinstance(path, str) else call.name
+    arguments = json.dumps(
+        call.arguments,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return f"{call.name}:{arguments}"
 
 
 def _replay_execution_state(messages: Sequence[Message]) -> _ExecutionState:

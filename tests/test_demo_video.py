@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,7 @@ import pytest
 from coding_agent.agent import SYSTEM_PROMPT
 from coding_agent.models import Message, Role, ToolCall
 from coding_agent.session import SessionStore, message_to_dict
-from scripts.render_demo_video import _load_evidence
+from scripts.render_demo_video import _load_evidence, _probe_duration
 
 DEMO_TASK = (
     "先查看工作区并阅读 calculator.py。只修改 calculator.py，修复 add 函数，"
@@ -158,3 +159,18 @@ def test_evidence_uses_independent_unittest_output(tmp_path: Path) -> None:
     assert "FORGED" not in verification_output
     assert "Ran 1 test" in verification_output
     assert "OK" in verification_output
+
+
+def test_media_probe_timeout_reports_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media = tmp_path / "media.wav"
+    media.write_bytes(b"placeholder")
+
+    def timeout(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired("ffprobe", 1)
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+
+    with pytest.raises(ValueError, match=r"ffprobe.*timeout"):
+        _probe_duration(media)

@@ -530,23 +530,27 @@ def _narration() -> str:
 
 
 def _probe_duration(path: Path) -> float:
-    completed = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(path),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=True,
-    )
+    try:
+        completed = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=True,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("ffprobe timeout while probing media") from None
     return float(completed.stdout.strip())
 
 
@@ -605,21 +609,25 @@ def render_video(repository: Path, session_id: str, output: Path) -> None:
     narration_path = work / "narration.txt"
     narration_path.write_text(_narration(), encoding="utf-8")
     audio_path = work / "narration.wav"
-    subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(repository / "scripts" / "synthesize_narration.ps1"),
-            "-TextPath",
-            str(narration_path),
-            "-OutputPath",
-            str(audio_path),
-        ],
-        check=True,
-    )
+    try:
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(repository / "scripts" / "synthesize_narration.ps1"),
+                "-TextPath",
+                str(narration_path),
+                "-OutputPath",
+                str(audio_path),
+            ],
+            timeout=120,
+            check=True,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("narration synthesis timeout") from None
     audio_duration = _probe_duration(audio_path)
     fixed_duration = sum(slide.duration for slide in slides[:-1])
     total_duration = max(sum(slide.duration for slide in slides), audio_duration + 2)
@@ -638,42 +646,46 @@ def render_video(repository: Path, session_id: str, output: Path) -> None:
     concat_path.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(concat_path),
-            "-i",
-            str(audio_path),
-            "-vf",
-            "fps=30,format=yuv420p",
-            "-af",
-            "apad",
-            "-t",
-            f"{total_duration:.3f}",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-crf",
-            "20",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-            "-movflags",
-            "+faststart",
-            "-y",
-            str(output),
-        ],
-        check=True,
-    )
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_path),
+                "-i",
+                str(audio_path),
+                "-vf",
+                "fps=30,format=yuv420p",
+                "-af",
+                "apad",
+                "-t",
+                f"{total_duration:.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "medium",
+                "-crf",
+                "20",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-movflags",
+                "+faststart",
+                "-y",
+                str(output),
+            ],
+            timeout=180,
+            check=True,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("ffmpeg video rendering timeout") from None
     rendered_duration = _probe_duration(output)
     print(
         json.dumps(
