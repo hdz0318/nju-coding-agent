@@ -254,3 +254,19 @@ def test_complete_does_not_retry_authentication_error_or_leak_key() -> None:
 
     assert attempts == 1
     assert "top-secret" not in str(captured.value)
+
+
+def test_complete_reports_safe_provider_error_message() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": "selected model does not support tools",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+
+    with pytest.raises(ProviderError, match="does not support tools"):
+        make_provider(handler).complete([Message(Role.USER, "work")], [])

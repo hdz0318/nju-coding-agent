@@ -69,6 +69,7 @@ class OpenAICompatibleProvider:
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._model = model
+        self._api_key = api_key
         self._max_retries = max(0, max_retries)
         self._sleep = sleep
         self._client = httpx.Client(
@@ -115,7 +116,7 @@ class OpenAICompatibleProvider:
                     f"after {attempt + 1} attempts"
                 )
             if response.is_error:
-                raise ProviderError(f"provider returned HTTP {response.status_code}")
+                raise ProviderError(self._safe_http_error(response))
 
             try:
                 raw_payload: object = response.json()
@@ -129,6 +130,25 @@ class OpenAICompatibleProvider:
 
     def _backoff(self, attempt: int) -> None:
         self._sleep(0.5 * (2**attempt))
+
+    def _safe_http_error(self, response: httpx.Response) -> str:
+        prefix = f"provider returned HTTP {response.status_code}"
+        try:
+            payload: object = response.json()
+        except (json.JSONDecodeError, ValueError):
+            return prefix
+        if not isinstance(payload, dict):
+            return prefix
+        data = cast(dict[str, object], payload)
+        error_value = data.get("error")
+        if not isinstance(error_value, dict):
+            return prefix
+        error = cast(dict[str, object], error_value)
+        message = error.get("message")
+        if not isinstance(message, str) or not message.strip():
+            return prefix
+        safe_message = message.replace(self._api_key, "[REDACTED]")[:500]
+        return f"{prefix}: {safe_message}"
 
     def _parse_response(self, payload: Mapping[str, Any]) -> AssistantTurn:
         choices_value: object = payload.get("choices")
