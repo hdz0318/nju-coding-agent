@@ -151,6 +151,20 @@ def test_evidence_binds_protected_test_to_trusted_hash(tmp_path: Path) -> None:
         _load_evidence(repository, session_id)
 
 
+def test_evidence_accepts_equivalent_crlf_test_fixture(tmp_path: Path) -> None:
+    repository, session_id = _make_repository(tmp_path)
+    for path in (
+        repository / "examples" / "buggy-calculator" / "test_calculator.py",
+        repository / "tmp" / "demo-workspace" / "test_calculator.py",
+    ):
+        content = path.read_bytes().replace(b"\r\n", b"\n")
+        path.write_bytes(content.replace(b"\n", b"\r\n"))
+
+    _tools, verification_output = _load_evidence(repository, session_id)
+
+    assert "Ran 1 test" in verification_output
+
+
 def test_evidence_uses_independent_unittest_output(tmp_path: Path) -> None:
     repository, session_id = _make_repository(tmp_path)
 

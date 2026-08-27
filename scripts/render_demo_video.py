@@ -194,8 +194,8 @@ def _load_evidence(
         raise ValueError("calculator does not exactly match the verified fix")
     source_test = repository / "examples" / "buggy-calculator" / "test_calculator.py"
     demo_test = workspace / "test_calculator.py"
-    source_hash = hashlib.sha256(source_test.read_bytes()).hexdigest()
-    demo_hash = hashlib.sha256(demo_test.read_bytes()).hexdigest()
+    source_hash = _canonical_text_sha256(source_test)
+    demo_hash = _canonical_text_sha256(demo_test)
     if source_hash != _PROTECTED_TEST_SHA256 or demo_hash != _PROTECTED_TEST_SHA256:
         raise ValueError("the protected test file does not match its trusted SHA-256")
 
@@ -312,6 +312,11 @@ def _load_evidence(
     if len(events) != 13:
         raise ValueError("live session must contain the expected 13 evidence events")
     return tools, verification_output
+
+
+def _canonical_text_sha256(path: Path) -> str:
+    canonical = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def _slides(
