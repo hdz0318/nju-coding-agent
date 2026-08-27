@@ -313,6 +313,7 @@ class _ExecutionState:
         self.failures = {
             key for key in self.failures if not key.startswith("unknown_tool:")
         }
+        self.failures.discard(call.name)
         self.failures.discard(failure_key)
         if call.name in {"write_file", "replace_in_file"}:
             self.needs_verification = True

@@ -522,6 +522,40 @@ def test_corrected_search_on_same_target_clears_failure(tmp_path: Path) -> None:
     assert result.reason is TerminationReason.COMPLETED
 
 
+def test_corrected_missing_target_argument_clears_generic_failure(
+    tmp_path: Path,
+) -> None:
+    read_tool = Tool(
+        "read_file",
+        "read",
+        {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        lambda _arguments, _context: ToolResult(True, output="ok"),
+    )
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(None, (ToolCall("1", "read_file", {}),)),
+            AssistantTurn(
+                None,
+                (ToolCall("2", "read_file", {"path": "same.py"}),),
+            ),
+            AssistantTurn("done", ()),
+        ]
+    )
+
+    result = make_agent(
+        tmp_path,
+        provider,
+        registry=ToolRegistry([read_tool]),
+    ).run("read same.py")
+
+    assert result.reason is TerminationReason.COMPLETED
+
+
 def test_successful_known_tool_recovers_unknown_tool_protocol_error(
     tmp_path: Path,
 ) -> None:
