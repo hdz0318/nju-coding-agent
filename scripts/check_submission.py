@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _MAX_HAN_CHARACTERS = 1_000
-_MAX_VIDEO_BYTES = 200 * 1024 * 1024
+_MAX_VIDEO_BYTES = 200_000_000
 _REPOSITORY_URL = re.compile(
     r"https://(?:github\.com|gitee\.com)/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 )
@@ -74,7 +74,7 @@ def validate_video(path: Path) -> VideoValidation:
         raise SubmissionValidationError("视频必须为 mp4 格式")
     size = path.stat().st_size
     if size > _MAX_VIDEO_BYTES:
-        raise SubmissionValidationError(f"视频大小为 {size} 字节，超过 200 MiB 限制")
+        raise SubmissionValidationError(f"视频大小为 {size} 字节，超过 200 MB 限制")
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
         raise SubmissionValidationError("无法验证视频：系统未安装 ffprobe")

@@ -17,3 +17,4 @@ htmlcov/
 !.env.example
 .coding-agent/
 tmp/
+submission/

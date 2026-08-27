@@ -123,10 +123,19 @@ def test_video_rejects_wrong_extension(tmp_path: Path) -> None:
         validate_video(video)
 
 
-def test_video_rejects_file_over_200_mib(tmp_path: Path) -> None:
+def test_video_rejects_file_over_200_mb(tmp_path: Path) -> None:
     video = tmp_path / "demo.mp4"
     with video.open("wb") as stream:
         stream.truncate(200 * 1024 * 1024 + 1)
 
     with pytest.raises(SubmissionValidationError, match="200"):
+        validate_video(video)
+
+
+def test_video_uses_decimal_200_mb_limit(tmp_path: Path) -> None:
+    video = tmp_path / "demo.mp4"
+    with video.open("wb") as stream:
+        stream.truncate(200_000_001)
+
+    with pytest.raises(SubmissionValidationError, match="200 MB"):
         validate_video(video)

@@ -9,8 +9,9 @@
 - 自研 Agent 循环：模型请求、tool-call 解析、工具调度和停止条件均在本地实现。
 - 六个本地工具：目录浏览、文件读取、文本搜索、文件写入、精确替换、命令执行。
 - 上下文压缩：把 assistant/tool 消息视为原子组，压缩后不会留下孤立的工具结果。
-- 安全策略：文件路径限制在 workspace 内；命令分为 safe、confirm、blocked 三档。
-- 可恢复轨迹：执行事件写入忽略入库的 JSONL，支持 `sessions` 查看和 `resume` 恢复。
+- 证据门槛：代码写入或验证命令失败会产生验证债务，只有成功的测试、构建、lint 或类型检查命令才能清除。
+- 安全策略：敏感路径和联接越界会被拒绝；命令采用 safe 明确许可、confirm 和 blocked 三档。
+- 可恢复轨迹：执行事件写入忽略入库且脱敏的 JSONL，仅允许恢复未终止、协议完整的会话。
 - 可测试：默认测试完全离线，脚本化模型会真实完成一次“读代码、改代码、跑测试”的任务。
 - Windows 友好：显式使用 UTF-8，已验证中文工作区路径。
 
@@ -75,7 +76,7 @@ coding-agent run --help
 | `--command-timeout` | `120` | 单条命令最长秒数 |
 | `--approval-mode` | `ask` | `ask` 询问风险操作；`auto` 自动批准 confirm 操作 |
 
-`auto` 只跳过 confirm 类操作的询问，blocked 命令始终拒绝。
+`auto` 只跳过 confirm 类操作的询问，blocked 命令始终拒绝。未知静态命令默认属于 confirm；动态调用、重定向、管道、命令拼接、环境变量路径和显式越界路径直接 blocked。
 
 ## 工作原理
 
@@ -99,7 +100,7 @@ Agent 每轮执行以下步骤：
 2. 严格解析普通文本或一个/多个函数工具调用。
 3. 在本机执行工具，把统一的 `{ok, output, error, metadata}` 结果写回对应 `tool_call_id`。
 4. 对历史做预算检查和确定性压缩。
-5. 模型返回无工具调用的文本时完成；否则继续下一轮。
+5. 模型返回无工具调用的文本且不存在未清偿的验证债务时完成；否则插入纠错提示并继续下一轮。
 
 ## 工具
 
@@ -128,12 +129,13 @@ HTTP 429、5xx、连接错误和超时采用有限指数退避；鉴权等永久
 
 ## 安全边界
 
-- 模型只能给出相对路径；解析后的目标必须仍位于 workspace 内。
+- 模型只能给出相对路径；解析后的目标必须仍位于 workspace 内，且不能读取 `.env`、`.git`、本地会话或虚拟环境。
 - 符号链接或目录联接指向工作区外时会被拒绝。
-- 递归删除、磁盘格式化、提权、编码命令执行和 Git 历史重写属于 blocked。
+- 递归删除、磁盘格式化、提权、编码/动态命令执行、重定向、命令拼接和 Git 历史重写属于 blocked。
 - 删除、联网下载、安装依赖及 Git 写操作属于 confirm。
 - 命令有超时和输出上限，执行目录固定为 workspace。
-- API key 仅从环境读取；`.env`、`.coding-agent/` 和虚拟环境均忽略入库。
+- 子进程会剥离名称中包含 key、token、secret、password、auth 或 credential 的环境变量。
+- API key 仅从环境读取；`.env`、`.coding-agent/` 和虚拟环境均忽略入库；轨迹还会按字段、凭据格式和当前配置值脱敏。
 
 这是应用层风险降低措施，不是操作系统沙箱。PowerShell 是完整编程语言，自动执行不可信模型输出仍有风险；处理重要项目时应使用版本控制、隔离账户或容器，并保持默认 `ask` 模式。
 
@@ -142,15 +144,10 @@ HTTP 429、5xx、连接错误和超时采用有限指数退避；鉴权等永久
 当前仓库位于中文路径时，Python 3.11 的 editable `.pth` 可能被系统 GBK 错误解码。开发环境因此使用普通 wheel 安装，并由 pytest 的 `pythonpath=src` 读取最新源码：
 
 ```powershell
-uv sync --extra dev --python 3.11 --no-editable `
-  --reinstall-package nju-coding-agent
-uv run --no-sync python -m pytest -q
-uv run --no-sync ruff format --check src tests scripts
-uv run --no-sync ruff check src tests scripts
-uv run --no-sync pyright src
+.\scripts\verify.ps1
 ```
 
-默认测试不访问模型 API。`tests/test_e2e_offline.py` 使用脚本化 provider，但文件和命令工具都是真实执行的。
+该脚本执行普通 wheel 安装、完整 pytest、Ruff 格式与 lint、Pyright，并运行提交文本检查。默认测试不访问模型 API；`tests/test_e2e_offline.py` 使用脚本化 provider，但文件和命令工具都是真实执行的。视频提交检查另需系统 PATH 中存在 `ffprobe`，它会验证 MP4 容器、视频流、时长不超过 120 秒且大小不超过十进制 200 MB。
 
 ## 目录结构
 
@@ -166,7 +163,7 @@ src/coding_agent/
 tests/           单元、集成和离线端到端测试
 examples/        演示用项目
 docs/            设计、实施计划和视频脚本
-scripts/         提交校验与演示准备脚本
+scripts/         验收、提交校验与演示准备脚本
 ```
 
 ## 演示
@@ -182,9 +179,9 @@ scripts/         提交校验与演示准备脚本
 ## 已知限制
 
 - 目前只实现非流式 Chat Completions 风格协议；不同“OpenAI 兼容”网关仍可能有字段差异。
-- 命令策略基于明确规则，不可能静态理解所有 PowerShell 间接副作用。
+- 命令策略采用保守的明确许可与语法拒绝，仍不可能静态理解所有 PowerShell 间接副作用。
 - 上下文压缩是确定性的，不调用模型生成语义摘要。
-- 会话恢复重建消息历史，但不会恢复已终止会话的进程状态。
+- 会话恢复只接受未终止且 assistant/tool 调用组完整的历史，不会恢复进程状态或猜测缺失工具结果。
 
 ## 许可证
 
