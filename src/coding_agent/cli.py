@@ -235,10 +235,10 @@ def _list_sessions(workspace: Path, console: Console) -> int:
 def _render_result(result: RunResult, console: Console) -> int:
     if result.reason is TerminationReason.COMPLETED:
         console.print("\n[bold green]Completed[/bold green]")
-        console.print(result.final_text)
+        console.print(_safe_for_console(result.final_text, console), markup=False)
         return 0
     console.print(f"\n[bold yellow]{result.reason.value}[/bold yellow]")
-    console.print(result.final_text)
+    console.print(_safe_for_console(result.final_text, console), markup=False)
     if result.reason in {
         TerminationReason.MAX_STEPS,
         TerminationReason.REPEATED_CALL,
@@ -247,6 +247,17 @@ def _render_result(result: RunResult, console: Console) -> int:
     if result.reason is TerminationReason.PROVIDER_ERROR:
         return 4
     return 130
+
+
+def _safe_for_console(text: str, console: Console) -> str:
+    encoding = getattr(console.file, "encoding", None)
+    if not isinstance(encoding, str):
+        return text
+    try:
+        text.encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        return text.encode(encoding, errors="replace").decode(encoding)
+    return text
 
 
 def entrypoint() -> None:

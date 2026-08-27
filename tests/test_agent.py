@@ -117,6 +117,8 @@ def test_unknown_tool_error_is_returned_to_model(tmp_path: Path) -> None:
         [
             AssistantTurn(None, (ToolCall("1", "missing", {}),)),
             AssistantTurn("recovered", ()),
+            AssistantTurn(None, (ToolCall("2", "echo", {"text": "verified"}),)),
+            AssistantTurn("recovered with evidence", ()),
         ]
     )
 
@@ -125,6 +127,68 @@ def test_unknown_tool_error_is_returned_to_model(tmp_path: Path) -> None:
     tool_message = provider.observed_messages[1][-1]
     assert result.reason is TerminationReason.COMPLETED
     assert "unknown tool" in (tool_message.content or "")
+    assert result.final_text == "recovered with evidence"
+
+
+def test_agent_does_not_complete_immediately_after_failed_tool_result(
+    tmp_path: Path,
+) -> None:
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(None, (ToolCall("1", "missing", {}),)),
+            AssistantTurn("Everything passed.", ()),
+            AssistantTurn("It still passed.", ()),
+        ]
+    )
+
+    result = make_agent(tmp_path, provider, max_steps=3).run("Verify the work")
+
+    assert result.reason is TerminationReason.MAX_STEPS
+    assert result.steps == 3
+    assert any(
+        message.role.value == "user" and "failed" in (message.content or "").lower()
+        for message in provider.observed_messages[-1]
+    )
+
+
+def test_successful_non_command_does_not_clear_failed_command_verification(
+    tmp_path: Path,
+) -> None:
+    failing_command = Tool(
+        "run_command",
+        "Fail a verification command",
+        {
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+        lambda _arguments, _context: ToolResult(False, error="tests failed"),
+    )
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(
+                None,
+                (ToolCall("1", "run_command", {"command": "tests"}),),
+            ),
+            AssistantTurn(None, (ToolCall("2", "echo", {"text": "edited"}),)),
+            AssistantTurn("Everything passed.", ()),
+            AssistantTurn("Still complete.", ()),
+        ]
+    )
+
+    result = make_agent(
+        tmp_path,
+        provider,
+        max_steps=4,
+        registry=ToolRegistry([echo_tool(), failing_command]),
+    ).run("Fix and verify")
+
+    assert result.reason is TerminationReason.MAX_STEPS
+    assert any(
+        "successful run_command" in (message.content or "")
+        for message in provider.observed_messages[-1]
+    )
 
 
 def test_three_identical_calls_trigger_repetition_guard(tmp_path: Path) -> None:

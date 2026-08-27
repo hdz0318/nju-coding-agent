@@ -76,6 +76,8 @@ class Agent:
 
     def _execute(self, conversation: Conversation) -> RunResult:
         step = 0
+        unrecovered_failure = False
+        needs_successful_command = False
         try:
             for step in range(1, self._max_steps + 1):
                 self._emit("model_request", {"step": step})
@@ -109,6 +111,30 @@ class Agent:
                     {"step": step, "tool_calls": len(turn.tool_calls)},
                 )
                 if not turn.tool_calls:
+                    if unrecovered_failure or needs_successful_command:
+                        if needs_successful_command:
+                            instruction = (
+                                "A code change or failed verification command still "
+                                "requires a successful run_command containing a test, "
+                                "build, lint, or type-check command. Inspect the "
+                                "latest "
+                                "error, correct the work, and run verification again."
+                            )
+                        else:
+                            instruction = (
+                                "The most recent tool call failed and has not been "
+                                "recovered. "
+                                "Do not claim completion. Inspect the error, take a "
+                                "corrective action, and obtain successful evidence."
+                            )
+                        reminder = Message(
+                            Role.USER,
+                            instruction,
+                        )
+                        conversation.add(reminder)
+                        self._persist_message(reminder)
+                        self._emit("verification_required", {"step": step})
+                        continue
                     final_text = turn.content or ""
                     self._session.append(
                         "completed", {"steps": step, "final_text": final_text}
@@ -121,7 +147,22 @@ class Agent:
                         self._session.session_id,
                     )
 
-                repeated = self._execute_tool_calls(turn.tool_calls, conversation, step)
+                repeated, outcomes = self._execute_tool_calls(
+                    turn.tool_calls, conversation, step
+                )
+                for call, succeeded in outcomes:
+                    if call.name == "run_command":
+                        if succeeded and _is_verification_command(call):
+                            needs_successful_command = False
+                            unrecovered_failure = False
+                        elif not succeeded:
+                            needs_successful_command = True
+                            unrecovered_failure = True
+                    elif call.name in {"write_file", "replace_in_file"} and succeeded:
+                        needs_successful_command = True
+                        unrecovered_failure = False
+                    else:
+                        unrecovered_failure = not succeeded
                 if repeated:
                     return self._terminate(
                         TerminationReason.REPEATED_CALL,
@@ -159,8 +200,9 @@ class Agent:
         calls: Sequence[ToolCall],
         conversation: Conversation,
         step: int,
-    ) -> bool:
+    ) -> tuple[bool, tuple[tuple[ToolCall, bool], ...]]:
         repeated = False
+        outcomes: list[tuple[ToolCall, bool]] = []
         for index, call in enumerate(calls):
             fingerprint = _fingerprint(call)
             if fingerprint == self._last_fingerprint:
@@ -182,18 +224,21 @@ class Agent:
                 result = self._registry.execute(call, self._tool_context)
 
             self._append_tool_result(call, result, conversation)
+            outcomes.append((call, result.ok))
             if repeated:
                 for remaining in calls[index + 1 :]:
+                    skipped = ToolResult(
+                        False,
+                        error="tool call was not executed: loop already terminated",
+                    )
                     self._append_tool_result(
                         remaining,
-                        ToolResult(
-                            False,
-                            error="tool call was not executed: loop already terminated",
-                        ),
+                        skipped,
                         conversation,
                     )
+                    outcomes.append((remaining, skipped.ok))
                 break
-        return repeated
+        return repeated, tuple(outcomes)
 
     def _append_tool_result(
         self,
@@ -243,3 +288,26 @@ def _fingerprint(call: ToolCall) -> str:
         sort_keys=True,
     )
     return hashlib.sha256(f"{call.name}\0{canonical}".encode()).hexdigest()
+
+
+def _is_verification_command(call: ToolCall) -> bool:
+    command = call.arguments.get("command")
+    if not isinstance(command, str):
+        return False
+    normalized = command.casefold()
+    markers = (
+        "pytest",
+        "unittest",
+        "npm test",
+        "pnpm test",
+        "yarn test",
+        "cargo test",
+        "go test",
+        "dotnet test",
+        "mvn test",
+        "gradle test",
+        "ruff",
+        "pyright",
+        "mypy",
+    )
+    return any(marker in normalized for marker in markers)

@@ -69,6 +69,26 @@ def test_completed_run_exits_zero_and_prints_result(tmp_path: Path) -> None:
     assert "all done" in stream.getvalue()
 
 
+def test_completed_run_replaces_characters_unsupported_by_output_encoding(
+    tmp_path: Path,
+) -> None:
+    raw = io.BytesIO()
+    text_stream = io.TextIOWrapper(raw, encoding="gbk")
+    console = Console(file=text_stream, color_system=None, force_terminal=False)
+    provider = FakeProvider([AssistantTurn("✅ 修复完成", ())])
+
+    code = main(
+        ["run", "work", "--workspace", str(tmp_path)],
+        environ={"CODING_AGENT_API_KEY": "secret"},
+        provider_factory=lambda _config: provider,
+        console=console,
+    )
+    text_stream.flush()
+
+    assert code == 0
+    assert "修复完成" in raw.getvalue().decode("gbk")
+
+
 def test_step_limit_exits_three(tmp_path: Path) -> None:
     console, _stream = output_console()
     provider = FakeProvider(
