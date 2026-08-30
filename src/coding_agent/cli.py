@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from rich.table import Table
 from coding_agent.agent import Agent
 from coding_agent.config import Config, ConfigError, load_config_environment
 from coding_agent.context import ContextInvariantError
-from coding_agent.models import RunResult, TerminationReason
+from coding_agent.models import Message, RunResult, TerminationReason
 from coding_agent.provider import OpenAICompatibleProvider, Provider
 from coding_agent.session import Session, SessionStore
 from coding_agent.tools.base import ToolContext, ToolRegistry
@@ -21,6 +22,18 @@ from coding_agent.tools.search import make_search_tool
 
 ProviderFactory = Callable[[Config], Provider]
 InputFunction = Callable[[str], str]
+_SUBCOMMANDS = frozenset({"run", "chat", "sessions", "resume"})
+
+
+def _normalize_argv(argv: Sequence[str] | None) -> list[str]:
+    values = list(sys.argv[1:] if argv is None else argv)
+    if not values:
+        return ["chat"]
+    if values[0] in _SUBCOMMANDS or values[0] in {"-h", "--help"}:
+        return values
+    if values[0].startswith("-"):
+        return ["chat", *values]
+    return values
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -31,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     run_parser = subparsers.add_parser("run", help="run one coding task")
-    run_parser.add_argument("task", help="programming task for the agent")
+    run_parser.add_argument("task", nargs="?", help="programming task for the agent")
     _add_runtime_options(run_parser)
 
     chat_parser = subparsers.add_parser("chat", help="run tasks interactively")
@@ -70,11 +83,17 @@ def main(
 ) -> int:
     parser = build_parser()
     try:
-        arguments = parser.parse_args(argv)
+        arguments = parser.parse_args(_normalize_argv(argv))
     except SystemExit as exit_signal:
         return int(exit_signal.code or 0)
 
     output = console or Console()
+    if arguments.command == "run" and arguments.task is None:
+        output.print(
+            "[red]coding-agent run requires TASK; "
+            "use coding-agent for interactive mode.[/red]"
+        )
+        return 2
     workspace = Path(str(arguments.workspace)).expanduser().resolve()
     if not workspace.is_dir():
         _print_dynamic(output, f"Workspace does not exist: {workspace}", style="red")
@@ -111,7 +130,7 @@ def main(
         )
         return _render_result(result, output)
     if arguments.command == "chat":
-        return _chat(config, provider, store, output, input_fn)
+        return _chat(config, provider, store.create(), output, input_fn)
     if arguments.command == "resume":
         try:
             session = store.open(str(arguments.session_id))
@@ -125,6 +144,15 @@ def main(
             messages = session.load_messages()
             if len(messages) < 2:
                 raise ValueError("session has no recoverable conversation")
+            if session.mode() == "chat":
+                return _chat(
+                    config,
+                    provider,
+                    session,
+                    output,
+                    input_fn,
+                    messages=messages,
+                )
             agent = _make_agent(config, provider, session, output, input_fn)
             result = agent.resume(messages)
         except (ContextInvariantError, ValueError) as error:
@@ -202,24 +230,41 @@ def _run_task(
 def _chat(
     config: Config,
     provider: Provider,
-    store: SessionStore,
+    session: Session,
     console: Console,
     input_fn: InputFunction,
+    *,
+    messages: list[Message] | None = None,
 ) -> int:
-    console.print("Interactive mode. Enter /exit to stop.")
+    agent = _make_agent(config, provider, session, console, input_fn)
+    agent.start_chat(messages)
+    console.print("Coding Agent")
+    _print_dynamic(console, f"Workspace: {config.workspace}")
+    _print_dynamic(console, f"Session: {session.session_id}")
+    console.print("Enter /exit to stop.")
     while True:
         try:
             task = input_fn("task> ").strip()
         except EOFError:
+            agent.close_chat()
             return 0
+        except KeyboardInterrupt:
+            agent.close_chat(interrupted=True)
+            return 130
         if task == "/exit":
+            agent.close_chat()
             return 0
         if not task:
             continue
-        result = _run_task(task, config, provider, store.create(), console, input_fn)
-        code = _render_result(result, console)
-        if code not in {0, 3}:
-            return code
+        _render_chat_turn(agent.chat_turn(task), console)
+
+
+def _render_chat_turn(result: RunResult, console: Console) -> None:
+    if result.reason is TerminationReason.COMPLETED:
+        console.print(_safe_for_console(result.final_text, console), markup=False)
+        return
+    _print_dynamic(console, result.reason.value, style="bold yellow")
+    console.print(_safe_for_console(result.final_text, console), markup=False)
 
 
 def _list_sessions(workspace: Path, console: Console) -> int:
