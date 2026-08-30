@@ -5,6 +5,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from coding_agent.agent import Agent
 from coding_agent.models import (
     AssistantTurn,
@@ -15,7 +17,7 @@ from coding_agent.models import (
     ToolResult,
 )
 from coding_agent.provider import ProviderError
-from coding_agent.session import SessionStore
+from coding_agent.session import SessionStore, message_to_dict
 from coding_agent.tools.base import Tool, ToolContext, ToolRegistry
 
 
@@ -702,3 +704,203 @@ def test_run_persists_terminal_event_and_messages(tmp_path: Path) -> None:
 
     assert [event["event"] for event in events].count("message") == 3
     assert events[-1]["event"] == "completed"
+
+
+def test_chat_turns_share_complete_history_and_one_terminal_event(
+    tmp_path: Path,
+) -> None:
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(None, (ToolCall("1", "echo", {"text": "first"}),)),
+            AssistantTurn("first done", ()),
+            AssistantTurn("second done", ()),
+        ]
+    )
+    session = SessionStore(tmp_path).create()
+    agent = Agent(
+        provider=provider,
+        registry=ToolRegistry([echo_tool()]),
+        tool_context=ToolContext(tmp_path, "auto", lambda _reason: True, 30),
+        session=session,
+        max_steps=3,
+        context_char_budget=10_000,
+    )
+
+    agent.start_chat()
+    first = agent.chat_turn("第一轮")
+    second = agent.chat_turn("继续")
+    agent.close_chat()
+
+    second_request = provider.observed_messages[2]
+    assert first.reason is TerminationReason.COMPLETED
+    assert second.reason is TerminationReason.COMPLETED
+    assert [message.role for message in second_request] == [
+        Role.SYSTEM,
+        Role.USER,
+        Role.ASSISTANT,
+        Role.TOOL,
+        Role.ASSISTANT,
+        Role.USER,
+    ]
+    assert second_request[-1].content == "继续"
+    events = session.load_events().events
+    assert events[0]["payload"]["mode"] == "chat"
+    assert [event["event"] for event in events].count("turn_completed") == 2
+    assert [event["event"] for event in events].count("completed") == 1
+
+
+def test_agent_rejects_mixed_or_duplicate_lifecycles(tmp_path: Path) -> None:
+    agent = make_agent(
+        tmp_path,
+        ScriptedProvider([AssistantTurn("early", ()), AssistantTurn("one shot", ())]),
+    )
+
+    with pytest.raises(RuntimeError, match="not been started"):
+        agent.chat_turn("early")
+    agent.start_chat()
+    with pytest.raises(RuntimeError, match="already started"):
+        agent.start_chat()
+    with pytest.raises(RuntimeError, match="already started"):
+        agent.run("one shot")
+    agent.close_chat()
+    with pytest.raises(RuntimeError, match="not active"):
+        agent.close_chat()
+
+
+def test_chat_rejects_blank_task_without_provider_request(tmp_path: Path) -> None:
+    provider = ScriptedProvider([AssistantTurn("unused", ())])
+    agent = make_agent(tmp_path, provider)
+    agent.start_chat()
+
+    with pytest.raises(ValueError, match="must not be blank"):
+        agent.chat_turn("   ")
+
+    assert provider.observed_messages == []
+
+
+def test_chat_max_steps_and_repetition_counters_reset_each_turn(
+    tmp_path: Path,
+) -> None:
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(None, (ToolCall("1", "echo", {"text": "same"}),)),
+            AssistantTurn(None, (ToolCall("2", "echo", {"text": "same"}),)),
+            AssistantTurn(None, (ToolCall("3", "echo", {"text": "same"}),)),
+            AssistantTurn(None, (ToolCall("4", "echo", {"text": "same"}),)),
+        ]
+    )
+    agent = make_agent(tmp_path, provider, max_steps=2)
+    agent.start_chat()
+
+    first = agent.chat_turn("first")
+    second = agent.chat_turn("second")
+
+    assert first.reason is TerminationReason.MAX_STEPS
+    assert second.reason is TerminationReason.MAX_STEPS
+    assert first.steps == 2
+    assert second.steps == 2
+
+
+def test_chat_provider_failure_preserves_history_for_retry(tmp_path: Path) -> None:
+    provider = ScriptedProvider(
+        [ProviderError("offline"), AssistantTurn("recovered", ())]
+    )
+    agent = make_agent(tmp_path, provider)
+    agent.start_chat()
+
+    failed = agent.chat_turn("first")
+    recovered = agent.chat_turn("retry")
+
+    assert failed.reason is TerminationReason.PROVIDER_ERROR
+    assert recovered.reason is TerminationReason.COMPLETED
+    assert [message.role for message in provider.observed_messages[1]] == [
+        Role.SYSTEM,
+        Role.USER,
+        Role.USER,
+    ]
+
+
+def test_chat_verification_debt_survives_step_limit(tmp_path: Path) -> None:
+    write = Tool(
+        "write_file",
+        "write",
+        {"type": "object", "properties": {}, "additionalProperties": True},
+        lambda _arguments, _context: ToolResult(True),
+    )
+    verify = Tool(
+        "run_command",
+        "verify",
+        {"type": "object", "properties": {}, "additionalProperties": True},
+        lambda _arguments, _context: ToolResult(
+            True,
+            metadata={
+                "verification_kind": "test",
+                "workspace_mutation_possible": False,
+            },
+        ),
+    )
+    provider = ScriptedProvider(
+        [
+            AssistantTurn(None, (ToolCall("w", "write_file", {}),)),
+            AssistantTurn("premature", ()),
+            AssistantTurn(None, (ToolCall("v", "run_command", {}),)),
+            AssistantTurn("verified", ()),
+        ]
+    )
+    agent = make_agent(
+        tmp_path,
+        provider,
+        max_steps=1,
+        registry=ToolRegistry([write, verify]),
+    )
+    agent.start_chat()
+
+    first = agent.chat_turn("edit")
+    second = agent.chat_turn("finish")
+    third = agent.chat_turn("verify now")
+    fourth = agent.chat_turn("report")
+
+    assert first.reason is TerminationReason.MAX_STEPS
+    assert second.reason is TerminationReason.MAX_STEPS
+    assert third.reason is TerminationReason.MAX_STEPS
+    assert fourth.reason is TerminationReason.COMPLETED
+    assert any(
+        message.role is Role.USER and "requires a successful" in (message.content or "")
+        for message in provider.observed_messages[2]
+    )
+
+
+def test_restored_chat_waits_for_explicit_turn_and_keeps_turn_number(
+    tmp_path: Path,
+) -> None:
+    session = SessionStore(tmp_path).create()
+    session.append("started", {"mode": "chat"})
+    messages = [
+        Message(Role.SYSTEM, "rules"),
+        Message(Role.USER, "first"),
+        Message(Role.ASSISTANT, "done"),
+    ]
+    for message in messages:
+        session.append("message", {"message": message_to_dict(message)})
+    session.append("turn_started", {"turn": 1, "task": "first"})
+    session.append("turn_completed", {"turn": 1, "steps": 1})
+    provider = ScriptedProvider([AssistantTurn("continued", ())])
+    agent = Agent(
+        provider=provider,
+        registry=ToolRegistry([echo_tool()]),
+        tool_context=ToolContext(tmp_path, "auto", lambda _reason: True, 30),
+        session=session,
+        max_steps=2,
+        context_char_budget=10_000,
+    )
+
+    agent.start_chat(messages)
+    assert provider.observed_messages == []
+    agent.chat_turn("second")
+
+    turn_started = [
+        event
+        for event in session.load_events().events
+        if event["event"] == "turn_started"
+    ]
+    assert turn_started[-1]["payload"]["turn"] == 2

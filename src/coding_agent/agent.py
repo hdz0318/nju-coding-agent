@@ -5,7 +5,7 @@ import json
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from coding_agent.context import ContextInvariantError, Conversation
 from coding_agent.models import (
@@ -58,12 +58,18 @@ class Agent:
         self._model_name = model_name
         self._last_fingerprint: str | None = None
         self._repeat_count = 0
+        self._lifecycle: Literal["new", "run", "chat", "closed"] = "new"
+        self._conversation: Conversation | None = None
+        self._verification: _ExecutionState | None = None
+        self._chat_turn_number = 0
 
     def run(self, task: str) -> RunResult:
+        self._start_run_lifecycle()
         conversation = Conversation(SYSTEM_PROMPT, task, self._context_char_budget)
         self._session.append(
             "started",
             {
+                "mode": "run",
                 "task": task,
                 "workspace": str(self._tool_context.workspace),
                 "max_steps": self._max_steps,
@@ -72,23 +78,97 @@ class Agent:
         )
         for message in conversation.messages:
             self._persist_message(message)
-        return self._execute(conversation)
+        return self._execute(
+            conversation,
+            _ExecutionState(),
+            event_mode="run",
+        )
 
     def resume(self, messages: list[Message]) -> RunResult:
+        self._start_run_lifecycle()
         verification = _replay_execution_state(messages)
         conversation = Conversation.from_messages(messages, self._context_char_budget)
         self._session.append("resumed", {"message_count": len(messages)})
         conversation.compact()
-        return self._execute(conversation, verification)
+        return self._execute(conversation, verification, event_mode="run")
+
+    def start_chat(self, messages: list[Message] | None = None) -> None:
+        if self._lifecycle != "new":
+            raise RuntimeError("agent lifecycle has already started")
+        self._lifecycle = "chat"
+        if messages is None:
+            self._session.append(
+                "started",
+                {
+                    "mode": "chat",
+                    "workspace": str(self._tool_context.workspace),
+                    "max_steps": self._max_steps,
+                    "model": self._model_name,
+                },
+            )
+            return
+        self._conversation = Conversation.from_messages(
+            messages, self._context_char_budget
+        )
+        self._verification = _replay_execution_state(messages)
+        self._chat_turn_number = self._session.chat_turn_count()
+        self._session.append("resumed", {"message_count": len(messages)})
+        self._conversation.compact()
+
+    def chat_turn(self, task: str) -> RunResult:
+        if self._lifecycle != "chat":
+            raise RuntimeError("chat has not been started")
+        if not task.strip():
+            raise ValueError("chat task must not be blank")
+        if self._conversation is None:
+            self._conversation = Conversation(
+                SYSTEM_PROMPT, task, self._context_char_budget
+            )
+            self._verification = _ExecutionState()
+            for message in self._conversation.messages:
+                self._persist_message(message)
+        else:
+            user = Message(Role.USER, task)
+            self._conversation.add(user)
+            self._persist_message(user)
+        self._chat_turn_number += 1
+        self._last_fingerprint = None
+        self._repeat_count = 0
+        self._session.append(
+            "turn_started", {"turn": self._chat_turn_number, "task": task}
+        )
+        if self._verification is None:
+            raise RuntimeError("chat verification state is unavailable")
+        return self._execute(
+            self._conversation,
+            self._verification,
+            event_mode="chat",
+            turn_number=self._chat_turn_number,
+        )
+
+    def close_chat(self, *, interrupted: bool = False) -> None:
+        if self._lifecycle != "chat":
+            raise RuntimeError("chat is not active")
+        event = "interrupted" if interrupted else "completed"
+        payload = {"turns": self._chat_turn_number}
+        self._session.append(event, payload)
+        self._emit(event, payload)
+        self._lifecycle = "closed"
+
+    def _start_run_lifecycle(self) -> None:
+        if self._lifecycle != "new":
+            raise RuntimeError("agent lifecycle has already started")
+        self._lifecycle = "run"
 
     def _execute(
         self,
         conversation: Conversation,
-        verification: _ExecutionState | None = None,
+        verification: _ExecutionState,
+        *,
+        event_mode: Literal["run", "chat"],
+        turn_number: int | None = None,
     ) -> RunResult:
         step = 0
-        if verification is None:
-            verification = _replay_execution_state(conversation.messages)
         try:
             for step in range(1, self._max_steps + 1):
                 self._emit("model_request", {"step": step})
@@ -101,6 +181,8 @@ class Agent:
                         TerminationReason.PROVIDER_ERROR,
                         f"Provider error: {error}",
                         step,
+                        event_mode=event_mode,
+                        turn_number=turn_number,
                     )
 
                 assistant = Message(
@@ -115,6 +197,8 @@ class Agent:
                         TerminationReason.PROVIDER_ERROR,
                         f"Provider returned invalid tool-call ordering: {error}",
                         step,
+                        event_mode=event_mode,
+                        turn_number=turn_number,
                     )
                 self._persist_message(assistant)
                 self._emit(
@@ -147,10 +231,18 @@ class Agent:
                         self._emit("verification_required", {"step": step})
                         continue
                     final_text = turn.content or ""
-                    self._session.append(
-                        "completed", {"steps": step, "final_text": final_text}
-                    )
-                    self._emit("completed", {"steps": step})
+                    if event_mode == "chat":
+                        payload: dict[str, object] = {
+                            "turn": turn_number or 0,
+                            "steps": step,
+                            "final_text": final_text,
+                        }
+                        self._session.append("turn_completed", payload)
+                        self._emit("turn_completed", payload)
+                    else:
+                        payload = {"steps": step, "final_text": final_text}
+                        self._session.append("completed", payload)
+                        self._emit("completed", {"steps": step})
                     return RunResult(
                         TerminationReason.COMPLETED,
                         final_text,
@@ -168,6 +260,8 @@ class Agent:
                         TerminationReason.REPEATED_CALL,
                         "Stopped after three identical consecutive tool calls.",
                         step,
+                        event_mode=event_mode,
+                        turn_number=turn_number,
                     )
                 report = conversation.compact()
                 if report.removed_characters:
@@ -180,19 +274,20 @@ class Agent:
                     self._session.append("compaction", payload)
                     self._emit("compaction", payload)
         except KeyboardInterrupt:
-            self._session.append("interrupted", {"steps": step})
-            self._emit("interrupted", {"steps": step})
-            return RunResult(
+            return self._terminate(
                 TerminationReason.INTERRUPTED,
                 "Interrupted by user.",
                 step,
-                self._session.session_id,
+                event_mode=event_mode,
+                turn_number=turn_number,
             )
 
         return self._terminate(
             TerminationReason.MAX_STEPS,
             f"Stopped after reaching the {self._max_steps}-step limit.",
             self._max_steps,
+            event_mode=event_mode,
+            turn_number=turn_number,
         )
 
     def _execute_tool_calls(
@@ -269,11 +364,29 @@ class Agent:
     def _persist_message(self, message: Message) -> None:
         self._session.append("message", {"message": message_to_dict(message)})
 
-    def _terminate(self, reason: TerminationReason, text: str, steps: int) -> RunResult:
-        self._session.append(
-            "failed", {"reason": reason.value, "steps": steps, "message": text}
-        )
-        self._emit("failed", {"reason": reason.value, "steps": steps})
+    def _terminate(
+        self,
+        reason: TerminationReason,
+        text: str,
+        steps: int,
+        *,
+        event_mode: Literal["run", "chat"],
+        turn_number: int | None,
+    ) -> RunResult:
+        payload: dict[str, object] = {
+            "reason": reason.value,
+            "steps": steps,
+            "message": text,
+        }
+        if event_mode == "chat":
+            payload["turn"] = turn_number or 0
+            event = "turn_failed"
+        elif reason is TerminationReason.INTERRUPTED:
+            event = "interrupted"
+        else:
+            event = "failed"
+        self._session.append(event, payload)
+        self._emit(event, payload)
         return RunResult(reason, text, steps, self._session.session_id)
 
     def _emit(self, event: str, payload: Mapping[str, object]) -> None:
