@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from coding_agent.models import Message, Role, ToolCall
 
@@ -102,6 +102,25 @@ class Session:
     def is_resumable(self) -> bool:
         names = {event.get("event") for event in self.load_events().events}
         return "message" in names and not bool(names & _TERMINAL_EVENTS)
+
+    def mode(self) -> Literal["run", "chat"]:
+        for record in self.load_events().events:
+            if record.get("event") != "started":
+                continue
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                return "run"
+            payload_data = cast(dict[str, object], payload)
+            if payload_data.get("mode") == "chat":
+                return "chat"
+            return "run"
+        return "run"
+
+    def chat_turn_count(self) -> int:
+        return sum(
+            record.get("event") == "turn_started"
+            for record in self.load_events().events
+        )
 
 
 class SessionStore:

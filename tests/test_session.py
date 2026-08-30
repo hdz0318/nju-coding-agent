@@ -107,6 +107,31 @@ def test_session_listing_marks_only_unfinished_runs_resumable(tmp_path: Path) ->
     assert not infos[finished.session_id].resumable
 
 
+def test_old_session_without_mode_defaults_to_run(tmp_path: Path) -> None:
+    session = SessionStore(tmp_path).create()
+    session.append("started", {"task": "legacy"})
+
+    assert session.mode() == "run"
+
+
+def test_chat_session_reports_mode_and_completed_turn_count(tmp_path: Path) -> None:
+    session = SessionStore(tmp_path).create()
+    session.append("started", {"mode": "chat"})
+    session.append("turn_started", {"turn": 1, "task": "first"})
+    session.append("turn_completed", {"turn": 1, "steps": 1})
+    session.append("turn_started", {"turn": 2, "task": "second"})
+
+    assert session.mode() == "chat"
+    assert session.chat_turn_count() == 2
+
+
+def test_unknown_stored_mode_is_treated_as_run(tmp_path: Path) -> None:
+    session = SessionStore(tmp_path).create()
+    session.append("started", {"mode": "future-mode"})
+
+    assert session.mode() == "run"
+
+
 def test_store_rejects_invalid_session_identifier(tmp_path: Path) -> None:
     store = SessionStore(tmp_path)
 
