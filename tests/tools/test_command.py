@@ -52,6 +52,44 @@ def test_classifies_explicit_command_path_escape_as_blocked(
 
 
 @pytest.mark.parametrize(
+    "command",
+    [
+        "Get-Content .env",
+        "gc -LiteralPath .env.local",
+        "type config/.env.production",
+        "cat .env",
+        "rg secret .env",
+    ],
+)
+def test_classifies_sensitive_environment_paths_as_blocked(
+    command: str, tmp_path: Path
+) -> None:
+    assert classify_command(command, tmp_path) is CommandRisk.BLOCKED
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get-Content *",
+        "Get-Content .e?v",
+        "Get-Content [.]env",
+        "Select-String secret *",
+        "rg secret --hidden .",
+    ],
+)
+def test_blocks_shell_content_readers_that_can_bypass_path_security(
+    command: str, tmp_path: Path
+) -> None:
+    assert classify_command(command, tmp_path) is CommandRisk.BLOCKED
+
+
+def test_blocks_shell_content_reader_even_for_public_environment_template(
+    tmp_path: Path,
+) -> None:
+    assert classify_command("Get-Content .env.example", tmp_path) is CommandRisk.BLOCKED
+
+
+@pytest.mark.parametrize(
     "command", ["Remove-Item a.txt", "git commit -m test", "uv add requests"]
 )
 def test_classifies_mutating_commands_for_confirmation(
@@ -175,6 +213,21 @@ def test_blocked_command_never_runs_in_auto_mode(tmp_path: Path) -> None:
 
     assert not result.ok
     assert "blocked" in (result.error or "")
+
+
+def test_command_cannot_read_sensitive_environment_file(tmp_path: Path) -> None:
+    secret = "must-not-leak"
+    (tmp_path / ".env").write_text(secret, encoding="utf-8")
+    registry = ToolRegistry([make_command_tool()])
+
+    result = registry.execute(
+        ToolCall("1", "run_command", {"command": "Get-Content .env"}),
+        make_context(tmp_path),
+    )
+
+    assert not result.ok
+    assert "blocked" in (result.error or "")
+    assert secret not in result.output
 
 
 def test_command_subprocess_cannot_read_api_key_environment(

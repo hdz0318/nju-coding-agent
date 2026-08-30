@@ -26,7 +26,17 @@ uv venv --python 3.11
 uv pip install .
 ```
 
-配置兼容服务。不要把真实密钥写进命令历史、源码或 README；下面只展示环境变量名：
+配置兼容服务。需要重复使用时，可在运行 `coding-agent` 的目录复制
+`.env.example` 为 `.env`，再填写真实值：
+
+```dotenv
+CODING_AGENT_API_KEY=<你的 API key>
+CODING_AGENT_BASE_URL=https://api.openai.com/v1
+CODING_AGENT_MODEL=gpt-4.1-mini
+```
+
+程序只会从 `.env` 读取上述三个白名单字段，不会导入其他项目变量；当前
+PowerShell 已设置的同名环境变量优先。也可以只为当前终端配置：
 
 ```powershell
 $env:CODING_AGENT_API_KEY = Read-Host 'API key'
@@ -65,6 +75,9 @@ coding-agent run --help
 | `CODING_AGENT_API_KEY` | 无，必填 | OpenAI 兼容服务的 API key |
 | `CODING_AGENT_BASE_URL` | `https://api.openai.com/v1` | API 基础地址 |
 | `CODING_AGENT_MODEL` | `gpt-4.1-mini` | 模型名称；可由兼容服务自定义 |
+
+CLI 会自动读取启动目录下的 `.env`。`.env` 不存在时只读取进程环境；两者
+同时存在时，进程环境优先。
 
 常用命令行参数：
 
@@ -133,11 +146,12 @@ HTTP 429、5xx、连接错误和超时采用有限指数退避；鉴权等永久
 - 符号链接或目录联接指向工作区外时会被拒绝。
 - 递归删除、磁盘格式化、提权、编码/动态命令执行、重定向、命令拼接和 Git 历史重写属于 blocked。
 - 删除、联网下载、安装依赖及 Git 写操作属于 confirm。
+- 命令工具拒绝 `Get-Content`、`Select-String`、`rg` 等直接内容读取命令；模型必须使用受路径约束的文件读取和搜索工具。
 - 命令有超时和输出上限，执行目录固定为 workspace。
 - 子进程会剥离名称中包含 key、token、secret、password、auth 或 credential 的环境变量。
-- API key 仅从环境读取；`.env`、`.coding-agent/` 和虚拟环境均忽略入库；轨迹还会按字段、凭据格式和当前配置值脱敏。
+- API key 从进程环境或启动目录的 `.env` 读取；只加载三个 `CODING_AGENT_*` 白名单字段且不做变量插值。`.env`、`.coding-agent/` 和虚拟环境均忽略入库，文件读取和搜索工具拒绝访问 `.env`；轨迹还会按字段、凭据格式和当前配置值脱敏。
 
-这是应用层风险降低措施，不是操作系统沙箱。PowerShell 是完整编程语言，自动执行不可信模型输出仍有风险；处理重要项目时应使用版本控制、隔离账户或容器，并保持默认 `ask` 模式。
+这是应用层风险降低措施，不是操作系统沙箱。命令工具会阻止常见的直接内容读取命令，但获准执行的项目脚本或测试仍具有当前用户对 workspace 的文件权限。如果 `.env` 位于 workspace 内，脚本仍可能读取它；需要隔离密钥时，应从 workspace 外的配置目录启动 Agent，并通过 `--workspace` 指向目标项目。PowerShell 是完整编程语言，自动执行不可信模型输出仍有风险；处理重要项目时应使用版本控制、隔离账户或容器，并保持默认 `ask` 模式。
 
 ## 开发与测试
 

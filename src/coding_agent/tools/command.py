@@ -16,6 +16,17 @@ _MAX_OUTPUT_CHARS = 40_000
 _SENSITIVE_ENVIRONMENT_NAME = re.compile(
     r"API_?KEY|TOKEN|SECRET|PASSWORD|AUTH|CREDENTIAL", re.IGNORECASE
 )
+_SENSITIVE_DOTENV_PATH = re.compile(
+    r"(?<![A-Za-z0-9_.-])\.env"
+    r"(?!\.example(?=$|[\s/\\'\"`,;:)\]}]))",
+    re.IGNORECASE,
+)
+_CONTENT_READER_COMMAND = re.compile(
+    r"(?:^|[\s\"'])"
+    r"(?:get-content|gc|cat|type|more|select-string|sls|rg|grep|findstr|"
+    r"format-hex|fhx)(?:\.exe)?(?=\s|[\"']|$)",
+    re.IGNORECASE,
+)
 
 
 class CommandRisk(StrEnum):
@@ -52,11 +63,11 @@ _CONFIRM_PATTERNS = (
 
 _SAFE_PATTERNS = (
     r"^(?:get-childitem|gci|ls|dir)(?:\s|$)",
-    r"^(?:get-content|gc|type|select-string|test-path)(?:\s|$)",
+    r"^test-path(?:\s|$)",
     r"^git\s+(?:status|diff|log|show|rev-parse|grep)(?:\s|$)",
     r"^git\s+branch(?:\s+--(?:show-current|list|contains|merged|no-merged))?(?:\s|$)",
     r"^(?:python|py)(?:\.exe)?\s+-m\s+(?:pytest|ruff|pyright)(?:\s|$)",
-    r"^(?:pytest|ruff|pyright|rg)(?:\.exe)?(?:\s|$)",
+    r"^(?:pytest|ruff|pyright)(?:\.exe)?(?:\s|$)",
     r"^uv\s+run\b[^\r\n]*\b(?:pytest|ruff|pyright)\b",
 )
 
@@ -204,6 +215,10 @@ def classify_command(command: str, workspace: Path) -> CommandRisk:
     if not normalized:
         return CommandRisk.BLOCKED
     if _contains_dynamic_or_composed_syntax(command):
+        return CommandRisk.BLOCKED
+    if _CONTENT_READER_COMMAND.search(command):
+        return CommandRisk.BLOCKED
+    if _SENSITIVE_DOTENV_PATH.search(command):
         return CommandRisk.BLOCKED
     if any(
         re.search(pattern, normalized, re.IGNORECASE) for pattern in _BLOCKED_PATTERNS

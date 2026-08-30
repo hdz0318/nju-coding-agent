@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from coding_agent.config import Config, ConfigError
+from coding_agent.config import Config, ConfigError, load_config_environment
 
 
 def test_config_requires_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -58,3 +58,18 @@ def test_config_rejects_invalid_approval_mode(
 
     with pytest.raises(ConfigError, match="approval mode"):
         Config.from_env(workspace=tmp_path, approval_mode="unsafe")
+
+
+def test_dotenv_does_not_interpolate_unrelated_process_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("UNRELATED_PROCESS_VALUE", "must-not-be-imported")
+    dotenv_path = tmp_path / ".env"
+    dotenv_path.write_text(
+        "CODING_AGENT_MODEL=${UNRELATED_PROCESS_VALUE}\n",
+        encoding="utf-8",
+    )
+
+    environment = load_config_environment({}, dotenv_path)
+
+    assert environment["CODING_AGENT_MODEL"] == "${UNRELATED_PROCESS_VALUE}"

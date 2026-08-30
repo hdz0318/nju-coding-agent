@@ -7,11 +7,20 @@ from typing import Any, Protocol, cast
 
 import httpx
 
+from coding_agent.dsml import (
+    DsmlParseError,
+    contains_dsml_tool_calls,
+    parse_dsml_tool_calls,
+)
 from coding_agent.models import AssistantTurn, Message, Role, ToolCall
 
 
 class ProviderError(RuntimeError):
     """Raised when a model request or response cannot be used safely."""
+
+
+class _RetryableResponseError(ProviderError):
+    """Raised when a successful HTTP response is unsafe to accept."""
 
 
 class Provider(Protocol):
@@ -98,7 +107,7 @@ class OpenAICompatibleProvider:
         for attempt in range(self._max_retries + 1):
             try:
                 response = self._client.post("chat/completions", json=payload)
-            except (httpx.TimeoutException, httpx.NetworkError) as error:
+            except httpx.TransportError as error:
                 if attempt >= self._max_retries:
                     raise ProviderError(
                         f"provider request failed after {attempt + 1} attempts: "
@@ -124,7 +133,16 @@ class OpenAICompatibleProvider:
                 raise ProviderError("provider response is not valid JSON") from None
             if not isinstance(raw_payload, dict):
                 raise ProviderError("provider response must be a JSON object")
-            return self._parse_response(cast(dict[str, Any], raw_payload))
+            try:
+                return self._parse_response(cast(dict[str, Any], raw_payload))
+            except _RetryableResponseError as error:
+                if attempt >= self._max_retries:
+                    raise ProviderError(
+                        f"provider returned an invalid response after "
+                        f"{attempt + 1} attempts: {error}"
+                    ) from None
+                self._backoff(attempt)
+                continue
 
         raise ProviderError("provider retry loop terminated unexpectedly")
 
@@ -174,10 +192,22 @@ class OpenAICompatibleProvider:
         if not isinstance(raw_calls_value, list):
             raise ProviderError("assistant tool_calls must be an array")
         raw_calls = cast(list[object], raw_calls_value)
-
         calls: list[ToolCall] = []
-        for raw_call in raw_calls:
-            calls.append(self._parse_tool_call(raw_call))
+        if (
+            not raw_calls
+            and isinstance(content, str)
+            and contains_dsml_tool_calls(content)
+        ):
+            try:
+                content, dsml_calls = parse_dsml_tool_calls(content)
+            except DsmlParseError as error:
+                raise _RetryableResponseError(
+                    f"invalid DSML tool-call markup: {error}"
+                ) from None
+            calls.extend(dsml_calls)
+        else:
+            for raw_call in raw_calls:
+                calls.append(self._parse_tool_call(raw_call))
         call_ids = [call.id for call in calls]
         if len(call_ids) != len(set(call_ids)):
             raise ProviderError("assistant tool call IDs must be unique")

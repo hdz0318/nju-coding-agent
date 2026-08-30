@@ -6,11 +6,38 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
 
+from dotenv import dotenv_values
+
 ApprovalMode = Literal["ask", "auto"]
+_CONFIG_ENVIRONMENT_NAMES = frozenset(
+    {
+        "CODING_AGENT_API_KEY",
+        "CODING_AGENT_BASE_URL",
+        "CODING_AGENT_MODEL",
+    }
+)
 
 
 class ConfigError(ValueError):
     """Raised when runtime configuration is missing or invalid."""
+
+
+def load_config_environment(
+    environ: Mapping[str, str], dotenv_path: Path
+) -> dict[str, str]:
+    """Merge allowlisted dotenv values under the existing process environment."""
+    merged: dict[str, str] = {}
+    if dotenv_path.is_file():
+        file_values = dotenv_values(dotenv_path, interpolate=False)
+        merged.update(
+            {
+                name: value
+                for name, value in file_values.items()
+                if name in _CONFIG_ENVIRONMENT_NAMES and value is not None
+            }
+        )
+    merged.update(environ)
+    return merged
 
 
 @dataclass(frozen=True, slots=True)

@@ -251,6 +251,138 @@ def test_complete_retries_rate_limit_then_succeeds() -> None:
     assert attempts == 2
 
 
+def test_complete_retries_remote_protocol_error_then_succeeds() -> None:
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.RemoteProtocolError(
+                "server disconnected without sending a response"
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    turn = make_provider(handler, max_retries=1).complete(
+        [Message(Role.USER, "work")], []
+    )
+
+    assert turn.content == "ok"
+    assert attempts == 2
+
+
+def test_complete_converts_dsml_markup_to_structured_tool_calls() -> None:
+    attempts = 0
+    bar = "\N{FULLWIDTH VERTICAL LINE}"
+    content = (
+        "Checking details.\n\n"
+        f"<{bar}DSML{bar}tool_calls>\n"
+        f'<{bar}DSML{bar}invoke name="run_command">\n'
+        f'<{bar}DSML{bar}parameter name="command" string="true">'
+        f"python -m pytest -q</{bar}DSML{bar}parameter>\n"
+        f'<{bar}DSML{bar}parameter name="timeout_seconds" string="false">'
+        f"300</{bar}DSML{bar}parameter>\n"
+        f"</{bar}DSML{bar}invoke>\n"
+        f'<{bar}DSML{bar}invoke name="read_file">\n'
+        f'<{bar}DSML{bar}parameter name="path" string="true">'
+        f"A{bar}B</{bar}DSML{bar}parameter>\n"
+        f"</{bar}DSML{bar}invoke>\n"
+        f"</{bar}DSML{bar}tool_calls>"
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": content}}]}
+        )
+
+    turn = make_provider(handler).complete([Message(Role.USER, "work")], [])
+
+    assert turn.content == "Checking details."
+    assert [call.name for call in turn.tool_calls] == ["run_command", "read_file"]
+    assert turn.tool_calls[0].arguments == {
+        "command": "python -m pytest -q",
+        "timeout_seconds": 300,
+    }
+    assert turn.tool_calls[1].arguments == {"path": f"A{bar}B"}
+    assert all(call.id for call in turn.tool_calls)
+    assert len({call.id for call in turn.tool_calls}) == 2
+    assert attempts == 1
+
+
+def test_complete_decodes_non_string_dsml_parameter_values() -> None:
+    content = (
+        "<|DSML|tool_calls>\n"
+        '<|DSML|invoke name="custom_tool">\n'
+        '<|DSML|parameter name="enabled" string="false">'
+        "true</|DSML|parameter>\n"
+        '<|DSML|parameter name="items" string="false">'
+        '["a",2]</|DSML|parameter>\n'
+        '<|DSML|parameter name="options" string="false">'
+        '{"nested":false}</|DSML|parameter>\n'
+        "</|DSML|invoke>\n"
+        "</|DSML|tool_calls>"
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": content}}]}
+        )
+
+    turn = make_provider(handler).complete([Message(Role.USER, "work")], [])
+
+    assert turn.content is None
+    assert len(turn.tool_calls) == 1
+    assert turn.tool_calls[0].arguments == {
+        "enabled": True,
+        "items": ["a", 2],
+        "options": {"nested": False},
+    }
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        (
+            "<|DSML|tool_calls>\n"
+            '<|DSML|invoke name="read_file">\n'
+            '<|DSML|parameter name="path" string="true">a.py'
+            "</|DSML|parameter>\n"
+            "</|DSML|tool_calls>"
+        ),
+        (
+            "<|DSML|tool_calls>\n"
+            '<|DSML|invoke name="read_file">\n'
+            '<|DSML|parameter name="path" string="true">a.py'
+            "</|DSML|parameter>\n"
+            '<|DSML|parameter name="path" string="true">b.py'
+            "</|DSML|parameter>\n"
+            "</|DSML|invoke>\n"
+            "</|DSML|tool_calls>"
+        ),
+        (
+            "<|DSML|tool_calls>\n"
+            '<|DSML|invoke name="read_file">\n'
+            '<|DSML|parameter name="start_line" string="false">'
+            "not-json</|DSML|parameter>\n"
+            "</|DSML|invoke>\n"
+            "</|DSML|tool_calls>"
+        ),
+        "<|DSML|tool_calls>\n</|DSML|tool_calls>",
+        "</|DSML|tool_calls><|DSML|tool_calls>",
+    ],
+)
+def test_complete_rejects_malformed_dsml_tool_markup(content: str) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": content}}]}
+        )
+
+    with pytest.raises(ProviderError, match="invalid response"):
+        make_provider(handler).complete([Message(Role.USER, "work")], [])
+
+
 def test_complete_does_not_retry_authentication_error_or_leak_key() -> None:
     attempts = 0
 

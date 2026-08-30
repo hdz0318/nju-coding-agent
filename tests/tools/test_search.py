@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -82,3 +84,61 @@ def test_python_search_skips_oversized_files(
     assert result.ok
     assert "small.txt" in result.output
     assert "huge.txt" not in result.output
+
+
+def test_python_search_does_not_read_sensitive_dotenv_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(search_module.shutil, "which", lambda _name: None)
+    (tmp_path / ".env").write_text("API_KEY=must-not-leak\n", encoding="utf-8")
+
+    result = ToolRegistry([make_search_tool()]).execute(
+        ToolCall(
+            "1",
+            "search_text",
+            {"query": "must-not-leak", "path": ".", "glob": "*"},
+        ),
+        context(tmp_path),
+    )
+
+    assert result.ok
+    assert result.output == "No matches found."
+    assert result.metadata["engine"] == "python"
+
+
+def test_ripgrep_results_from_sensitive_dotenv_file_are_discarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dotenv_path = tmp_path / ".env"
+    dotenv_path.write_text("API_KEY=must-not-leak\n", encoding="utf-8")
+    event = {
+        "type": "match",
+        "data": {
+            "path": {"text": str(dotenv_path)},
+            "lines": {"text": "API_KEY=must-not-leak\n"},
+            "line_number": 1,
+        },
+    }
+    completed = subprocess.CompletedProcess(
+        args=["rg"],
+        returncode=0,
+        stdout=json.dumps(event),
+        stderr="",
+    )
+    monkeypatch.setattr(search_module.shutil, "which", lambda _name: "rg")
+    monkeypatch.setattr(
+        search_module.subprocess, "run", lambda *_args, **_kwargs: completed
+    )
+
+    result = ToolRegistry([make_search_tool()]).execute(
+        ToolCall(
+            "1",
+            "search_text",
+            {"query": "must-not-leak", "path": ".", "glob": "*"},
+        ),
+        context(tmp_path),
+    )
+
+    assert result.ok
+    assert result.output == "No matches found."
+    assert result.metadata["engine"] == "ripgrep"

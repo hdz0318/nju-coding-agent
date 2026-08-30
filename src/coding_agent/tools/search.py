@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from coding_agent.models import ToolResult
-from coding_agent.security import resolve_workspace_path
+from coding_agent.security import PathSecurityError, resolve_workspace_path
 from coding_agent.tools.base import Tool, ToolContext
 
 _MAX_FILES = 10_000
@@ -117,7 +117,8 @@ def _search_with_rg(
             path = workspace / path
         try:
             relative = path.resolve().relative_to(workspace.resolve()).as_posix()
-        except ValueError:
+            resolve_workspace_path(workspace, relative)
+        except (OSError, PathSecurityError, ValueError):
             continue
         matches.append(f"{relative}:{line_number}:{line_text.rstrip()}")
         if len(matches) >= _MAX_MATCHES:
@@ -134,16 +135,22 @@ def _search_with_python(
     for path in candidates:
         if not path.is_file() or any(part in _IGNORED_PARTS for part in path.parts):
             continue
-        relative = path.relative_to(workspace).as_posix()
-        if not (fnmatch.fnmatch(path.name, glob) or fnmatch.fnmatch(relative, glob)):
+        try:
+            relative = path.relative_to(workspace).as_posix()
+            safe_path = resolve_workspace_path(workspace, relative)
+        except (OSError, PathSecurityError, ValueError):
+            continue
+        if not (
+            fnmatch.fnmatch(safe_path.name, glob) or fnmatch.fnmatch(relative, glob)
+        ):
             continue
         visited += 1
         if visited > _MAX_FILES:
             break
         try:
-            if path.stat().st_size > _MAX_INPUT_BYTES:
+            if safe_path.stat().st_size > _MAX_INPUT_BYTES:
                 continue
-            text = path.read_text(encoding="utf-8")
+            text = safe_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
         for line_number, line in enumerate(text.splitlines(), start=1):

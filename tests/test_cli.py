@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,7 @@ from typing import Any
 from rich.console import Console
 
 from coding_agent.cli import main
+from coding_agent.config import Config
 from coding_agent.models import AssistantTurn, Message, Role, ToolCall
 from coding_agent.provider import ProviderError
 from coding_agent.session import SessionStore, message_to_dict
@@ -52,6 +54,68 @@ def test_run_requires_api_key(tmp_path: Path) -> None:
 
     assert code == 2
     assert "CODING_AGENT_API_KEY" in stream.getvalue()
+
+
+def test_run_loads_coding_agent_values_from_current_directory_dotenv(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CODING_AGENT_API_KEY", raising=False)
+    monkeypatch.delenv("CODING_AGENT_BASE_URL", raising=False)
+    monkeypatch.delenv("CODING_AGENT_MODEL", raising=False)
+    (tmp_path / ".env").write_text(
+        "CODING_AGENT_API_KEY=file-secret\n"
+        "CODING_AGENT_BASE_URL=https://example.test/v1\n"
+        "CODING_AGENT_MODEL=dotenv-model\n",
+        encoding="utf-8",
+    )
+    console, stream = output_console()
+    provider = FakeProvider([AssistantTurn("loaded", ())])
+
+    code = main(
+        ["run", "work", "--workspace", str(tmp_path)],
+        provider_factory=lambda _config: provider,
+        console=console,
+    )
+
+    assert code == 0
+    assert "loaded" in stream.getvalue()
+
+
+def test_process_environment_overrides_dotenv_without_exporting_other_values(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CODING_AGENT_API_KEY", "process-secret")
+    monkeypatch.delenv("CODING_AGENT_BASE_URL", raising=False)
+    monkeypatch.delenv("CODING_AGENT_MODEL", raising=False)
+    monkeypatch.delenv("UNRELATED_PROJECT_SECRET", raising=False)
+    (tmp_path / ".env").write_text(
+        "CODING_AGENT_API_KEY=file-secret\n"
+        "CODING_AGENT_BASE_URL=https://example.test/v1\n"
+        "CODING_AGENT_MODEL=dotenv-model\n"
+        "UNRELATED_PROJECT_SECRET=must-not-be-exported\n",
+        encoding="utf-8",
+    )
+    console, _stream = output_console()
+    provider = FakeProvider([AssistantTurn("loaded", ())])
+    received: list[Config] = []
+
+    def provider_factory(config: Config) -> FakeProvider:
+        received.append(config)
+        return provider
+
+    code = main(
+        ["run", "work", "--workspace", str(tmp_path)],
+        provider_factory=provider_factory,
+        console=console,
+    )
+
+    assert code == 0
+    assert received[0].api_key == "process-secret"
+    assert received[0].base_url == "https://example.test/v1"
+    assert received[0].model == "dotenv-model"
+    assert "UNRELATED_PROJECT_SECRET" not in os.environ
 
 
 def test_completed_run_exits_zero_and_prints_result(tmp_path: Path) -> None:

@@ -9,7 +9,7 @@ from rich.console import Console
 from rich.table import Table
 
 from coding_agent.agent import Agent
-from coding_agent.config import Config, ConfigError
+from coding_agent.config import Config, ConfigError, load_config_environment
 from coding_agent.context import ContextInvariantError
 from coding_agent.models import RunResult, TerminationReason
 from coding_agent.provider import OpenAICompatibleProvider, Provider
@@ -82,7 +82,11 @@ def main(
     if arguments.command == "sessions":
         return _list_sessions(workspace, output)
 
-    source = os.environ if environ is None else environ
+    source = (
+        load_config_environment(os.environ, Path.cwd() / ".env")
+        if environ is None
+        else environ
+    )
     try:
         config = Config.from_env(
             workspace=workspace,
