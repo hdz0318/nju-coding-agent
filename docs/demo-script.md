@@ -8,19 +8,29 @@
 
 1. 使用 1920x1080 或更高分辨率，终端字体调到观众可读。
 2. 提前安装项目并设置 API 环境变量；画面中不要打开、输入或回显密钥。
-3. 运行 `.\scripts\prepare_demo.ps1`，确认 `tmp\demo-workspace` 中只有两个初始文件。
+3. 运行 `.\scripts\prepare_demo.ps1`，确认 `tmp\demo-workspace` 中只有两个初始文件，再执行 `Set-Location .\tmp\demo-workspace`。
 4. 单独运行一次选定模型，确认它支持 OpenAI 风格 tool calling；正式录制前再次重置演示目录。
 5. 浏览器预先打开公开仓库首页，终端预先进入仓库根目录。
 
-正式命令：
+正式启动命令（默认把当前目录作为 workspace）：
 
 ```powershell
-.\.venv\Scripts\coding-agent.exe run `
-  '先查看工作区并阅读 calculator.py。只修改 calculator.py，修复 add 函数，使现有测试通过，并禁止修改测试文件。使用 python -m unittest -v test_calculator.py 运行测试，并且只能根据真实成功输出总结。' `
-  --workspace .\tmp\demo-workspace `
-  --approval-mode auto `
-  --max-steps 12
+coding-agent --approval-mode auto --max-steps 12
 ```
+
+出现 `task>` 后输入：
+
+```text
+先查看工作区并阅读 calculator.py。只修改 calculator.py，修复 add 函数，使现有测试通过，并禁止修改测试文件。使用 python -m unittest -v test_calculator.py 运行测试，并且只能根据真实成功输出总结。
+```
+
+第一轮完成后，在同一个 `task>` 再输入：
+
+```text
+再运行一次完全相同的 python -m unittest -v test_calculator.py，并确认是否修改过测试文件。
+```
+
+展示第二轮结果后输入 `/exit`。两次输入共享终端开头显示的同一个 Session ID。
 
 ## 120 秒时间线
 
@@ -34,11 +44,11 @@
 
 ### 15-80 秒：真实任务
 
-画面：运行上述命令。等待模型时允许加速，但保留工具调用顺序。终端应依次显示 `list_files` 或 `read_file`、`replace_in_file` 或 `write_file`、`run_command`，最后显示 Completed。演示测试只使用 Python 标准库 `unittest`，不在录制时联网安装依赖。
+画面：运行上述启动命令并输入第一轮任务。等待模型时允许加速，但保留工具调用顺序。终端应依次显示 `list_files` 或 `read_file`、`replace_in_file` 或 `write_file`、`run_command` 和模型总结。随后输入第二轮验证要求，让画面保留同一个 Session ID 和新的测试输出。演示测试只使用 Python 标准库 `unittest`，不在录制时联网安装依赖。
 
 解说：
 
-> Agent 把任务、历史和六个工具的 JSON Schema 发给模型。模型返回 tool call 后，我会校验参数并在指定 workspace 本地执行。每个结果通过原始 tool-call ID 回填，所以模型能看到文件内容、修改是否成功和测试输出，再决定下一步。写入代码后，必须出现成功的测试、构建、lint 或类型检查命令，循环才允许正常完成。
+> Agent 把任务、历史和六个工具的 JSON Schema 发给模型。模型返回 tool call 后，我会校验参数并在当前 workspace 本地执行。每个结果通过原始 tool-call ID 回填，所以模型能看到文件内容、修改是否成功和测试输出，再决定下一步。第二次输入仍使用同一个 Conversation 和 Session，因此模型能引用第一轮结果；但最大步数和重复调用计数会按用户输入重新计算。写入代码后，验证债务会跨轮保留，只有真实成功的测试、构建、lint 或类型检查才能清除。
 
 如果首次 unittest 失败，不要剪掉恢复过程；这是证明循环真实运行的好素材。只压缩纯等待时间。
 
@@ -48,7 +58,7 @@
 
 解说：
 
-> 这里不是固定脚本：离线端到端测试用的是脚本化模型，但刚才演示调用的是真实模型，文件和命令工具始终在本机执行。模型没有工具调用、且不存在未清偿的验证债务时，循环才正常结束。
+> 这里不是固定脚本：离线端到端测试用的是脚本化模型，但刚才演示调用的是真实模型，文件和命令工具始终在本机执行。第一轮模型没有工具调用、且不存在未清偿的验证债务时，只结束当前输入；我还能在同一个会话继续要求它复查。
 
 ### 105-120 秒：设计亮点与仓库
 

@@ -12,6 +12,7 @@
 - 证据门槛：代码写入或验证命令失败会产生验证债务，只有成功的测试、构建、lint 或类型检查命令才能清除。
 - 安全策略：敏感路径和联接越界会被拒绝；命令采用 safe 明确许可、confirm 和 blocked 三档。
 - 可恢复轨迹：执行事件写入忽略入库且脱敏的 JSONL，仅允许恢复未终止、协议完整的会话。
+- 连续对话：直接运行 `coding-agent` 即以当前目录为工作区；后续输入共享同一 Session、完整模型/工具历史和验证状态。
 - 可测试：默认测试完全离线，脚本化模型会真实完成一次“读代码、改代码、跑测试”的任务。
 - Windows 友好：显式使用 UTF-8，已验证中文工作区路径。
 
@@ -44,19 +45,33 @@ $env:CODING_AGENT_BASE_URL = 'https://api.openai.com/v1'
 $env:CODING_AGENT_MODEL = 'gpt-4.1-mini'
 ```
 
-运行一个任务：
+默认在当前目录进入连续对话：
 
 ```powershell
-.\.venv\Scripts\coding-agent.exe run `
-  '阅读当前项目，修复失败测试，并说明修改与验证结果' `
-  --workspace .
+.\.venv\Scripts\coding-agent.exe
 ```
 
-也可以安装后直接使用：
+看到 `task>` 后直接输入任务；模型给出本轮结果后仍可继续追问。例如先输入
+`阅读当前项目，修复失败测试，并说明修改与验证结果`，下一轮再输入
+`重新运行测试，并确认没有修改测试文件`。两轮共享同一个 Session ID、对话历史、
+工具结果和验证状态。输入 `/exit` 正常退出；Windows 下也可按 Ctrl+Z 后 Enter
+发送 EOF。
 
-```text
-coding-agent run "<task>" [options]
+安装后支持以下形式：
+
+```powershell
+# 当前目录进入连续对话（默认）
+coding-agent
+
+# 指定其他项目进入连续对话
+coding-agent --workspace "C:\path\to\project"
+
+# 显式连续对话别名
 coding-agent chat [options]
+
+# 一次性模式，适合脚本和 CI
+coding-agent run "<task>" [options]
+
 coding-agent sessions --workspace <path>
 coding-agent resume <session-id> [options]
 ```
@@ -84,7 +99,7 @@ CLI 会自动读取启动目录下的 `.env`。`.env` 不存在时只读取进�
 | 参数 | 默认值 | 作用 |
 | --- | --- | --- |
 | `--workspace` | 当前目录 | Agent 唯一允许操作的工作区 |
-| `--max-steps` | `30` | 最大模型轮数 |
+| `--max-steps` | `30` | 每条用户输入允许的最大模型轮数 |
 | `--context-budget` | `120000` | 近似字符预算 |
 | `--command-timeout` | `120` | 单条命令最长秒数 |
 | `--approval-mode` | `ask` | `ask` 询问风险操作；`auto` 自动批准 confirm 操作 |
@@ -128,11 +143,10 @@ Agent 每轮执行以下步骤：
 
 ## 终止条件
 
-- 模型返回 final text：正常完成，退出码 `0`。
-- 达到最大轮数：退出码 `3`。
-- 连续三次请求相同工具和参数：触发重复调用熔断，退出码 `3`。
-- 模型接口错误：退出码 `4`。
-- 用户按 Ctrl+C：退出码 `130`。
+- 一次性 `run` 中，模型返回 final text 时正常完成，退出码 `0`；达到最大轮数或重复调用熔断为 `3`，模型接口错误为 `4`，Ctrl+C 为 `130`。
+- 连续 chat 中，final text 只结束当前输入并回到 `task>`；每条输入独立计算 `--max-steps` 和重复调用次数。
+- 连续 chat 的 Provider 错误、最大轮数、重复调用或执行中断只结束当前输入，不会丢弃先前历史或尚未清偿的验证债务。
+- 输入 `/exit` 或 EOF 正常关闭整个 chat；等待输入时按 Ctrl+C 以 `130` 关闭。
 
 HTTP 429、5xx、连接错误和超时采用有限指数退避；鉴权等永久性 4xx 错误不会重试。异常文本不会包含 Authorization 头。
 
@@ -197,7 +211,7 @@ scripts/         验收、提交校验与演示准备脚本
 - 目前只实现非流式 Chat Completions 风格协议；不同“OpenAI 兼容”网关仍可能有字段差异。
 - 命令策略采用保守的明确许可与语法拒绝，仍不可能静态理解所有 PowerShell 间接副作用。
 - 上下文压缩是确定性的，不调用模型生成语义摘要。
-- 会话恢复只接受未终止且 assistant/tool 调用组完整的历史，不会恢复进程状态或猜测缺失工具结果。
+- 会话恢复只接受未终止且 assistant/tool 调用组完整的历史。chat 会话恢复后先等待新输入，并从消息记录重建验证状态；不会猜测或修复缺失工具结果。
 
 ## 许可证
 
